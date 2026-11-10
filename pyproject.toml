@@ -1,0 +1,10 @@
+[project]
+name = "bkitevsim"
+version = "0.1.0"
+description = "System performance evaluation simulation framework for CO3007"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false
