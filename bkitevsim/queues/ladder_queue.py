@@ -19,6 +19,7 @@ Based on the Ladder Queue data structure optimized for PDES simulations.
 from __future__ import annotations
 from typing import Generic, TypeVar, List, Optional, Dict
 from collections import defaultdict
+import math
 import threading
 
 # Binary search library
@@ -35,7 +36,8 @@ class LadderQueue(Generic[T]):
        
     Attributes:
         bucket_width: Time range covered by each bucket.
-        num_buckets: Number of buckets in the ladder (circular buffer).
+        num_buckets: Retained constructor setting for compatibility; bucket
+            indices are absolute so long simulations cannot wrap in time.
         _buckets: A dictionary mapping bucket index to list of events
         _bucket_boundaries: A sorted list of bucket boundaries (timestamps) bucket min timestamps
         _min_bucket_idx: Current minimum bucket index for fast access
@@ -61,7 +63,7 @@ class LadderQueue(Generic[T]):
         self._size = 0
     
     def _get_bucket_index(self, timestamp: float) -> int:
-        """Calculate bucket index for a given timestamp.
+        """Calculate an absolute bucket index for a given timestamp.
         
         Args:
             timestamp: The timestamp to calculate bucket index for.
@@ -69,7 +71,9 @@ class LadderQueue(Generic[T]):
         Returns:
             The bucket index for the given timestamp.
         """
-        return int(timestamp / self.bucket_width) % self.num_buckets
+        # Wrapping at num_buckets makes later events appear earlier once the
+        # simulation passes num_buckets * bucket_width.
+        return math.floor(timestamp / self.bucket_width)
     
     def _get_bucket_min_time(self, bucket_idx: int) -> float:
         """Get the minimum timestamp for a bucket index.

@@ -446,12 +446,12 @@ class BkSysCoEventLoop:
                     alive_lps = [lp_id for lp_id, status in self._lp_status.items()
                              if status != BkSysCoLPStatus.TERMINATED]
                     if alive_lps:
-                        logger.info("All LPs terminated - simulation complete")
-                    else:
                         logger.warning(
                             "No events or timers left before end_time; "
                             f"stranded LPs: "
                             f"{ {lp_id: self._lp_waiting_for.get(lp_id) for lp_id in alive_lps} }")
+                    else:
+                        logger.info("All LPs terminated - simulation complete")
                     break
 
                 # After processing time advancement, elapse new events to progress time

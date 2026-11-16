@@ -19,6 +19,58 @@ uv run python -m apps.distributed_sequential_app
 uv run python -m apps.synchronous_sequential_app
 ```
 
+## Course registration queueing network
+
+The six-station scenario runs on the existing coroutine event loop:
+
+```text
+Clients -> S1 Network (M/M/inf) -> S2 Gateway (M/M/n/n) -> Router
+    -> S3 Main pool (M/M/c/K) ----\
+    -> S4 Fallback (M/M/1/K) -----+-> S5 Database (M/M/c)
+                                     -> S6 Audit logger (M/M/1) -> Response
+```
+
+The router sends each admitted request to S3 with probability `p` and to S4
+with probability `1-p`. A full S2, S3, or S4 rejects the request. The S4 route
+is a probabilistic secondary path, not an overflow retry from a full S3.
+
+Run the requested baseline:
+
+```bash
+uv run python -m scenarios.course_registration_network
+uv run python -m scenarios.course_registration_network --replications 30 --json
+```
+
+The baseline uses `c=1`, `K=10`, `lambda=8`, and `mu=10` per server at **each**
+station. The original Phase 1 report does not specify gateway server count or
+routing probability for this network, so the scenario explicitly assumes
+`n=4` and `p=0.8`. Change them with `--n` and `--p`. Other options include
+`--duration`, `--warmup`, `--seed`, `--c`, `--K`, `--lambda-rate`, and `--mu`.
+All rates use the same simulation-time unit. The finite capacities include
+requests in service and waiting. A seeded Poisson source creates arrivals;
+each service duration is sampled independently from an exponential law.
+Only the external source is explicitly Poisson. After loss and routing,
+downstream arrival streams need not be exactly Poisson; their metrics are
+estimated by the network simulation rather than single-queue formulas.
+
+The output reports `L`, `Lq`, `W`, `Wq`, `X`, `P_block`, `U`, and `B_mean` for
+each station and the network. `L`, `Lq`, and `B_mean` are time averages over
+`[warmup, duration]`; `W` and `Wq` use completed requests that entered the
+scope during that window. `X` counts completions per observed time unit and
+`P_block` divides rejections by offered arrivals. S1 has no defined utilization
+percentage, so its `U` is `n/a`. Network `U` is the average utilization of
+finite workers S2-S6; network `B_mean` includes all six stations.
+Requests still in the system at the horizon are counted as unfinished, rather
+than assigned a zero response time. The `--replications` option changes the
+seed for each run and reports mean metrics plus 95% confidence interval
+half-widths for network `W`, `X`, and `P_block`.
+
+Run the network checks with:
+
+```bash
+uv run python -m unittest discover -s tests
+```
+
 `uv sync` creates the local `.venv` environment from `pyproject.toml` and `uv.lock`. The project currently has no third-party dependencies. To add one later, use `uv add <package>`; to remove it, use `uv remove <package>`. Commit `pyproject.toml` and `uv.lock` so everyone uses the same resolved dependencies. Keep `.venv` and Python caches out of Git.
 
 ### Make targets
