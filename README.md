@@ -14,14 +14,50 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if it is n
 
 ```bash
 uv sync
+uv run python -m scenarios.single_queue
 uv run python -m scenarios.coroutine_network_sim
 uv run python -m apps.distributed_sequential_app
 uv run python -m apps.synchronous_sequential_app
 ```
 
-## Course registration queueing network
+## Standalone queueing models
 
-The six-station scenario runs on the existing coroutine event loop:
+Use `--model` to run a single queue under one of the six configurations.
+The default, `--model all`, runs each configuration with its own queue state
+and the same seed.
+
+| Model | `--model` | Servers | Total capacity |
+| --- | --- | ---: | ---: |
+| M/M/1 | `mm1` | 1 | Unlimited |
+| M/M/1/K | `mm1k` | 1 | `K` |
+| M/M/∞ | `mminf` | Unlimited | Unlimited |
+| M/M/n/n | `mmnn` | `n` | `n` |
+| M/M/c | `mmc` | `c` | Unlimited |
+| M/M/c/K | `mmck` | `c` | `K` |
+
+```bash
+uv run python -m scenarios.single_queue --model all
+uv run python -m scenarios.single_queue --model mmck --c 3 --K 8 --json
+uv run python -m scenarios.single_queue --model mmnn --n 4 --duration 50 --warmup 0
+```
+
+The models use Poisson arrivals, independent exponential service times, and
+FCFS service wherever requests can wait. Capacity includes both waiting
+requests and requests in service. The defaults are `lambda=8`, `mu=10` per
+server, `c=2`, `n=2`, and `K=10`. Set `--lambda-rate`, `--mu`, or `--seed` to
+change the workload. The default observation window is `[100, 1000]`. Set
+`--duration` and `--warmup` to change it.
+
+The output includes mean population `L`, mean queue length `Lq`, mean response
+time `W`, mean waiting time `Wq`, throughput `X`, blocking probability
+`P_block`, utilization `U`, and mean busy servers `B_mean`. `W` and `Wq` use
+requests that both arrived and completed during the observation window.
+Utilization is reported as `n/a` for M/M/∞. JSON also includes the seed,
+effective capacity and server count, event count, and request counts.
+
+## Extension: Course registration queueing network
+
+The six-station scenario runs on the coroutine event loop:
 
 ```text
 Clients -> S1 Network (M/M/inf) -> S2 Gateway (M/M/n/n) -> Router
@@ -31,20 +67,18 @@ Clients -> S1 Network (M/M/inf) -> S2 Gateway (M/M/n/n) -> Router
 ```
 
 The router sends each admitted request to S3 with probability `p` and to S4
-with probability `1-p`. A full S2, S3, or S4 rejects the request. The S4 route
-is a probabilistic secondary path, not an overflow retry from a full S3.
+with probability `1-p`. A full S2, S3, or S4 rejects the request.
 
-Run the requested baseline:
+Run the network extension:
 
 ```bash
 uv run python -m scenarios.course_registration_network
 uv run python -m scenarios.course_registration_network --replications 30 --json
 ```
 
-The baseline uses `c=1`, `K=10`, `lambda=8`, and `mu=10` per server at **each**
-station. The original Phase 1 report does not specify gateway server count or
-routing probability for this network, so the scenario explicitly assumes
-`n=4` and `p=0.8`. Change them with `--n` and `--p`. Other options include
+The baseline uses `c=1`, `K=10`, `lambda=8`, and `mu=10` per server. The
+default gateway has `n=4` servers and the main routing probability is `p=0.8`.
+Change them with `--n` and `--p`. Other options include
 `--duration`, `--warmup`, `--seed`, `--c`, `--K`, `--lambda-rate`, and `--mu`.
 All rates use the same simulation-time unit. The finite capacities include
 requests in service and waiting. A seeded Poisson source creates arrivals;
@@ -52,6 +86,8 @@ each service duration is sampled independently from an exponential law.
 Only the external source is explicitly Poisson. After loss and routing,
 downstream arrival streams need not be exactly Poisson; their metrics are
 estimated by the network simulation rather than single-queue formulas.
+When a service completion and an arrival share a timestamp, the completion
+has priority and frees capacity before the arrival is tested.
 
 The output reports `L`, `Lq`, `W`, `Wq`, `X`, `P_block`, `U`, and `B_mean` for
 each station and the network. `L`, `Lq`, and `B_mean` are time averages over
@@ -65,13 +101,36 @@ than assigned a zero response time. The `--replications` option changes the
 seed for each run and reports mean metrics plus 95% confidence interval
 half-widths for network `W`, `X`, and `P_block`.
 
-Run the network checks with:
+Run the simulation checks with:
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
 
 `uv sync` creates the local `.venv` environment from `pyproject.toml` and `uv.lock`. The project currently has no third-party dependencies. To add one later, use `uv add <package>`; to remove it, use `uv remove <package>`. Commit `pyproject.toml` and `uv.lock` so everyone uses the same resolved dependencies. Keep `.venv` and Python caches out of Git.
+
+## Coroutine scheduling
+
+The event queue sorts by timestamp, then by `Event.priority` (smaller numbers
+first), then by insertion order. A matching `wait_for` or `wait_for_multiple`
+consumes the event. If there is no matching waiter, `handle_event` receives it.
+The default handler buffers the event for a later wait.
+
+Use `wait_until` and `advance_time` for simulation delays. Event wait timeouts
+use simulation time and raise `TIMEOUT_ERROR`. A matching event at the
+deadline takes precedence. A timeout of zero checks the buffer immediately.
+`cancel_lp` cancels a coroutine, and the scheduler cancels remaining waits
+at shutdown. A send to an unknown receiver raises `CommunicationError`.
+
+Set `workers` on `BkSysCoEventLoop` or `SimulationOptions` to enable conservative
+parallel dispatch. At each timestamp and priority, the coordinator can run
+handlers for distinct LPs with positive `lookahead` together. Each such handler
+can access its own LP state and publish events at or after the handler's event
+timestamp plus its lookahead. The coordinator joins the workers and publishes
+their events in queue order before advancing time. A send before the allowed
+time raises `CausalityError`. LPs with zero lookahead and coroutine continuations
+run on the coordinator. The course registration CLI accepts `--workers`, and
+its immediate transfers between stations use zero lookahead.
 
 ### Make targets
 ```bash

@@ -7,15 +7,21 @@ simulation-time units; no wall-clock sleeping models service.
 from __future__ import annotations
 
 import argparse
-from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import json
 import math
 import random
 from statistics import mean, stdev
 from typing import Any
 
-from bkitevsim.core import Event, BkSysCoLogicalProcess, BkSysCoEventLoop
+from bkitevsim.core import BkSysCoEventLoop, Event
+from models.queueing import (
+    PoissonSource,
+    QueueingLP as NetworkLP,
+    QueueStation as FCFSQueueStation,
+    Request as Request,
+    SERVICE_COMPLETION_PRIORITY as SERVICE_COMPLETION_PRIORITY,
+)
 
 
 SOURCE, NETWORK, GATEWAY, ROUTER, MAIN, FALLBACK, DATABASE, AUDIT, SINK = range(9)
@@ -53,52 +59,12 @@ class NetworkConfig:
             raise ValueError("Require 0 <= warmup < duration")
 
 
-@dataclass
-class Request:
-    request_id: int
-    created_at: float
-    arrivals: dict[int, float] = field(default_factory=dict)
-    starts: dict[int, float] = field(default_factory=dict)
-    total_wait: float = 0.0
-
-
-class NetworkLP(BkSysCoLogicalProcess):
-    """Event-driven LP; the coroutine only keeps the LP alive until the horizon."""
-
-    async def coroutine_run(self) -> None:
-        await self.wait_until(self._event_loop.end_time)
-
-    def emit(self, when: float, receiver: int, kind: str, payload: Any = None) -> None:
-        self.send_event(Event(when, self.lp_id, receiver, kind, payload))
-
-
-class RequestSource(NetworkLP):
+class RequestSource(PoissonSource):
     def __init__(self, config: NetworkConfig):
-        super().__init__(SOURCE)
-        self.config = config
-        self.rng = random.Random(config.seed)
-        self.next_id = 0
-        self.observed_arrivals = 0
-
-    async def coroutine_run(self) -> None:
-        first = self.rng.expovariate(self.config.arrival_rate)
-        if first <= self.config.duration:
-            self.emit(first, SOURCE, "GENERATE")
-        await super().coroutine_run()
-
-    def handle_event(self, event: Event) -> None:
-        now = event.timestamp
-        self.next_id += 1
-        request = Request(self.next_id, now)
-        if now >= self.config.warmup:
-            self.observed_arrivals += 1
-        self.emit(now, NETWORK, "ARRIVAL", request)
-        next_time = now + self.rng.expovariate(self.config.arrival_rate)
-        if next_time <= self.config.duration:
-            self.emit(next_time, SOURCE, "GENERATE")
+        super().__init__(SOURCE, NETWORK, config)
 
 
-class QueueStation(NetworkLP):
+class QueueStation(FCFSQueueStation):
     def __init__(
         self,
         lp_id: int,
@@ -108,90 +74,7 @@ class QueueStation(NetworkLP):
         next_lp: int,
         config: NetworkConfig,
     ):
-        super().__init__(lp_id)
-        self.servers = servers  # None means infinitely many servers.
-        self.capacity = capacity  # Includes both service and waiting places.
-        self.service_rate = service_rate
-        self.next_lp = next_lp
-        self.config = config
-        self.rng = random.Random(config.seed + 1009 * lp_id)
-        self.waiting: deque[Request] = deque()
-        self.active: dict[int, Request] = {}
-        self.arrivals = 0
-        self.blocked = 0
-        self.completed = 0
-        self.response_samples: list[float] = []
-        self.wait_samples: list[float] = []
-        self.area_q = 0.0
-        self.area_b = 0.0
-        self.last_event_time = 0.0
-
-    def _integrate(self, now: float) -> None:
-        start = max(self.last_event_time, self.config.warmup)
-        elapsed = max(0.0, min(now, self.config.duration) - start)
-        self.area_q += len(self.waiting) * elapsed
-        self.area_b += len(self.active) * elapsed
-        self.last_event_time = now
-
-    def _start(self, request: Request, now: float) -> None:
-        request.starts[self.lp_id] = now
-        request.total_wait += now - request.arrivals[self.lp_id]
-        self.active[request.request_id] = request
-        self.emit(
-            now + self.rng.expovariate(self.service_rate),
-            self.lp_id,
-            "SERVICE_DONE",
-            request,
-        )
-
-    def handle_event(self, event: Event) -> None:
-        now = event.timestamp
-        self._integrate(now)
-        request: Request = event.payload
-        if event.event_type == "ARRIVAL":
-            request.arrivals[self.lp_id] = now
-            if now >= self.config.warmup:
-                self.arrivals += 1
-            if self.capacity is not None and len(self.active) + len(self.waiting) >= self.capacity:
-                if now >= self.config.warmup:
-                    self.blocked += 1
-                self.emit(now, SINK, "REJECT", (request, self.lp_id))
-            elif self.servers is None or len(self.active) < self.servers:
-                self._start(request, now)
-            else:
-                self.waiting.append(request)
-        elif event.event_type == "SERVICE_DONE":
-            if self.active.pop(request.request_id, None) is None:
-                raise RuntimeError(f"Request {request.request_id} is not in service at {self.lp_id}")
-            if now >= self.config.warmup:
-                self.completed += 1
-                if request.arrivals[self.lp_id] >= self.config.warmup:
-                    self.response_samples.append(now - request.arrivals[self.lp_id])
-                    self.wait_samples.append(request.starts[self.lp_id] - request.arrivals[self.lp_id])
-            if self.waiting:
-                self._start(self.waiting.popleft(), now)
-            self.emit(now, self.next_lp, "ARRIVAL" if self.next_lp != SINK else "RESPONSE", request)
-        else:
-            raise ValueError(f"Unexpected event type: {event.event_type}")
-
-    def metrics(self) -> dict[str, float | int | None]:
-        self._integrate(self.config.duration)
-        observed = self.config.duration - self.config.warmup
-        b_mean = self.area_b / observed
-        return {
-            "L": (self.area_q + self.area_b) / observed,
-            "Lq": self.area_q / observed,
-            "W": mean(self.response_samples) if self.response_samples else None,
-            "Wq": mean(self.wait_samples) if self.wait_samples else None,
-            "X": self.completed / observed,
-            "P_block": self.blocked / self.arrivals if self.arrivals else None,
-            "U": b_mean / self.servers if self.servers is not None else None,
-            "B_mean": b_mean,
-            "arrivals": self.arrivals,
-            "completed": self.completed,
-            "blocked": self.blocked,
-            "unfinished": len(self.active) + len(self.waiting),
-        }
+        super().__init__(lp_id, servers, capacity, service_rate, next_lp, config, result_lp=SINK)
 
 
 class Router(NetworkLP):
@@ -232,9 +115,9 @@ class ResultSink(NetworkLP):
             raise ValueError(f"Unexpected result event: {event.event_type}")
 
 
-def run_once(config: NetworkConfig) -> dict[str, Any]:
+def run_once(config: NetworkConfig, *, workers: int = 1) -> dict[str, Any]:
     """Run one replication and return stage and end-to-end metrics."""
-    loop = BkSysCoEventLoop(end_time=config.duration, bucket_width=0.1)
+    loop = BkSysCoEventLoop(end_time=config.duration, bucket_width=0.1, workers=workers)
     source = RequestSource(config)
     sink = ResultSink(config)
     stations = {
@@ -247,7 +130,6 @@ def run_once(config: NetworkConfig) -> dict[str, Any]:
     }
     for lp in (source, *stations.values(), Router(config), sink):
         loop.register_lp(lp)
-        lp.set_event_loop(loop)
     event_stats = loop.run()
     stage_results = {NAMES[k]: station.metrics() for k, station in stations.items()}
     observed = config.duration - config.warmup
@@ -279,11 +161,11 @@ def run_once(config: NetworkConfig) -> dict[str, Any]:
     }
 
 
-def run_replications(config: NetworkConfig, count: int) -> dict[str, Any]:
+def run_replications(config: NetworkConfig, count: int, *, workers: int = 1) -> dict[str, Any]:
     """Report mean metrics and 95% normal-approximation intervals across seeds."""
     if count < 1:
         raise ValueError("replications must be positive")
-    runs = [run_once(replace(config, seed=config.seed + i)) for i in range(count)]
+    runs = [run_once(replace(config, seed=config.seed + i), workers=workers) for i in range(count)]
     keys = ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")
 
     def aggregate(rows: list[dict[str, Any]]) -> dict[str, float | None]:
@@ -317,10 +199,14 @@ def main() -> None:
     parser.add_argument("--warmup", type=float, default=100.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--replications", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=1, help="Workers for causally independent event handlers")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     config = NetworkConfig(args.lambda_rate, args.mu, args.c, args.K, args.n, args.p, args.duration, args.warmup, args.seed)
-    result = run_once(config) if args.replications == 1 else run_replications(config, args.replications)
+    if args.replications == 1:
+        result = run_once(config, workers=args.workers)
+    else:
+        result = run_replications(config, args.replications, workers=args.workers)
     if args.json:
         print(json.dumps(result, indent=2))
         return

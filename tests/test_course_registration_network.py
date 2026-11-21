@@ -1,15 +1,17 @@
 import unittest
 
-from bkitevsim.core import Event
+from bkitevsim.core import BkSysCoEventLoop, Event
 from bkitevsim.queues import LadderQueue
 from scenarios.course_registration_network import (
     DATABASE,
     GATEWAY,
     MAIN,
     NETWORK,
+    SINK,
     NetworkConfig,
     QueueStation,
     Request,
+    ResultSink,
     run_once,
 )
 
@@ -65,6 +67,26 @@ class EventQueueTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.TestCase):
+    def test_service_completion_frees_capacity_before_same_time_arrival(self):
+        config = NetworkConfig(duration=1, warmup=0)
+        loop = BkSysCoEventLoop(end_time=config.duration)
+        station = QueueStation(MAIN, servers=1, capacity=1, service_rate=10, next_lp=SINK, config=config)
+        station.rng.expovariate = lambda rate: 1
+        loop.register_lp(station)
+        loop.register_lp(ResultSink(config))
+        for request_id in (0, 1):
+            loop.schedule_event(Event(request_id, 0, MAIN, "ARRIVAL", Request(request_id, request_id)))
+
+        loop.run()
+
+        self.assertEqual(station.blocked, 0)
+        self.assertEqual(station.completed, 1)
+        self.assertEqual(set(station.active), {1})
+
+    def test_worker_mode_preserves_network_metrics(self):
+        config = NetworkConfig(duration=20, warmup=0, seed=7)
+        self.assertEqual(run_once(config, workers=4), run_once(config))
+
     def test_metrics_remain_physical_on_long_run(self):
         result = run_once(NetworkConfig(duration=250, warmup=25, seed=11))
         for row in (result["network"], *result["stages"].values()):
