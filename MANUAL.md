@@ -42,7 +42,7 @@ uv run python -m scenarios.single_queue --model mm1k --lambda-rate 10 --mu 12 --
 
 Total capacity includes waiting requests and requests in service. In the example, `K=66` gives one place in service and 65 waiting places. With `mmnn`, a request starts service if a server is free and is rejected otherwise.
 
-Use `--c` for the server count in `mmc` and `mmck`. Use `--n` for the server count and capacity in `mmnn`. The default values for `c`, `n`, and `K` are 2, 2, and 10.
+Use `--c` for the server count in `mmc` and `mmck`. Use `--n` for the server count and capacity in `mmnn`. The default values for `c`, `n`, and `K` are 2, 2, and 10. To match the M/M/4/4 reference in Table 8 of the report, add `--n 4`.
 
 Select `all` to run each model separately. This is the default choice.
 
@@ -94,6 +94,7 @@ These options apply to standalone queues and network runs. The full study sets t
 | --- | --- | --- |
 | `--lambda-rate` | Average requests arriving per time unit | `8` |
 | `--mu` | Service rate per server. Mean service time is `1 / mu` | `10` |
+| `--n` | Gateway servers in the network. Servers and capacity for `mmnn` | `4` in the network, `2` for standalone queues |
 | `--duration` | Time when the simulation ends | `1000` |
 | `--warmup` | Initial period before measurements begin | `100` |
 | `--seed` | Random seed. Reuse it with the same settings to repeat a run | `42` |
@@ -120,7 +121,7 @@ uv run python -m scenarios.course_registration_study --help
 | `U` | Share of time a server is busy. For example, `0.80` means 80% |
 | `B_mean` | Average number of busy servers |
 
-At a station, `W` uses requests that arrive and finish during the observation period. `Wq` uses requests that arrive and start service during that period. For the whole network, `Wq` is the total waiting time across all stations, averaged over requests that arrive and complete during the period. A `blocked` request was rejected. An `unfinished` request is still waiting or in service at the end. For M/M/inf, `U` is shown as `n/a` because there is no fixed server count.
+At a station, `W` uses requests that arrive and finish during the observation period. `Wq` uses requests that arrive and start service during that period. For the whole network, `Wq` is the total waiting time across all stations, averaged over requests that arrive and complete during the period. A `blocked` request was rejected. An `unfinished` request is still waiting or in service at the end. For M/M/inf, `U` is shown as `n/a` because there is no fixed server count. In the `Network` row, `L` and `B_mean` are sums over the six stations, and `U` is the busy share of all servers at S2 to S6 together.
 
 To save a network run as JSON in PowerShell, use this command.
 
@@ -139,7 +140,39 @@ The study saves directly to `results/course_registration_study.json`. Use `--out
 
 The three targets are `W` at most 1.35, `X` at least 7.6, and network loss at most 1%. The study compares the averages with these limits.
 
-## 5. Fix common problems
+## 5. Reproduce the evaluation results
+
+These commands create the files used in [EVALUATION.md](EVALUATION.md). Run them in this order.
+
+```powershell
+# 1. Factorial study, seed 42 by default
+uv run python -m scenarios.course_registration_study --jobs 4
+
+# 2. Sample event log, seed 42
+uv run python -m scenarios.course_registration_network --duration 20 --warmup 5 --event-log results/course_registration_event_log.json
+
+# 3. Comparison with Tables 3, 8, and 9, seed 2026 by default
+uv run python -m scenarios.course_registration_verification --jobs 10
+
+# 4. Longer runs for the Table 8 values outside their intervals
+uv run python -m scenarios.course_registration_verification --follow-up-duration 4000 --seed 2027 --jobs 10
+
+# 5. Chart of the study results
+uv run --no-project --with matplotlib python -m scenarios.course_registration_charts
+
+# 6. Unit tests
+uv run python -m unittest discover -s tests
+```
+
+- Step 3 reads the baseline runs from step 1, so run it after the study finishes.
+- Step 4 needs a longer duration and a different seed than step 3.
+- Step 5 adds matplotlib only for this command, because `uv sync` does not install it.
+- Steps 1 to 5 replace the files in `results/`. To keep them, write to new paths: `--output` in steps 1, 3, 4, and 5, and a new `--event-log` path in step 2. Steps 3 and 4 must use the same `--output`. If step 1 uses a new path, pass it to steps 3 and 5 with `--study-results`.
+- `--jobs` changes only the run time. The seeds are fixed before the runs start, so the results stay the same.
+
+To run the Jackson network from Table 9 on its own, add `--jackson` to a network run. It removes the capacity limits at S2, S3, and S4.
+
+## 6. Fix common problems
 
 | Problem | What to check |
 | --- | --- |
@@ -149,3 +182,5 @@ The three targets are `W` at most 1.35, `X` at least 7.6, and network loss at mo
 | The command rejects the capacity | Use `K >= c` for the M/M/c/K standalone queue or for S3 in the network |
 | A delay metric is `n/a` | Check that requests reach the station and have time to start or finish service |
 | The study file has not appeared | Wait for the first setting to finish. Watch the console for progress |
+| `No module named 'matplotlib'` | Run the chart command with `uv run --no-project --with matplotlib`, as in section 5 |
+| The verification says the study file is not complete or has no baseline | Finish the full study first, or point `--study-results` to a complete study file |
