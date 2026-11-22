@@ -1,219 +1,217 @@
-# Mô tả Metrics và Workload
+# Workload and Metrics of the Course Registration Network
 
-> Tài liệu này phục vụ 2 mục trong đề:
-> - **Phase 1** – "Performance metrics" (bước 3 trong quy trình 10 bước).
-> - **Phase 2** – "A description of the workload" (bước 4, 7).
->
-> Mọi nhận xét về code bên dưới tụi mình đều đã đọc source và chạy thử để kiểm tra lại (Python 3.12, commit `e8a70f8`).
+## 1. Purpose
 
----
+This document is the Phase 2 deliverable "A description of the workload". It also describes the performance metrics as they are implemented in the simulator, so that a reader can check each reported number against the code that produces it.
 
-## 1. Tụi mình đang đánh giá cái gì?
+The system under study is the six-station open queuing network of the revised specification:
 
-Đề yêu cầu cài các mô hình hàng đợi **M/M/1, M/M/1/K, M/M/∞, M/M/n/n, M/M/c, M/M/c/K** (và mạng hàng đợi) trên framework BKsyspeEvsim, rồi đánh giá hiệu năng của chúng. Ngoài ra phải ánh xạ bài toán **giao tiếp bất đồng bộ, non-blocking** sang tham số hàng đợi.
-
-Cách ánh xạ tụi mình dùng (dựa theo `scenarios/coroutine_network_sim.py` và Figure 2 trong đề):
-
-| Thế giới thật (async message) | Hàng đợi | Trong code |
-|---|---|---|
-| Message/request tới socket | Khách đến (arrival) | `Event` có `event_type="ARRIVAL"` |
-| Khoảng cách giữa 2 message | Interarrival time, trung bình `1/λ` | `mean_interarrivaltime` |
-| Thời gian handler xử lý 1 message | Service time, trung bình `1/μ` | `mean_servicetime` |
-| Số worker/coroutine xử lý song song | Số server `c` | `maxServer` |
-| Kích thước buffer của socket | Sức chứa `K` | giống `max_buffer_size` của `SocketState` |
-| Message bị bỏ khi buffer đầy | Khách bị từ chối (blocking) | giống `stats["dropped"]` |
-| Độ trễ mạng giữa 2 LP | Lookahead | `lookahead` của LP |
-
-Như vậy có **2 thứ** có thể đo:
-1. **Hệ thống được mô phỏng** (hàng đợi): chờ bao lâu, server bận bao nhiêu %, mất bao nhiêu message… Đây là phần chính của BTL.
-2. **Bản thân simulator**: chạy nhanh hay chậm, xử lý được bao nhiêu event/giây. Phần này dùng để so cấu hình (dispatcher, `bucket_width`) và để biết chạy thí nghiệm tốn bao lâu.
-
----
-
-## 2. Framework hiện tại đo được gì? (đã check code)
-
-Đọc hết code thì thấy framework **chỉ có sẵn số đo phía simulator**. Mọi metric của hàng đợi đều phải tự code.
-
-| Số đo | Có ở đâu | Ý nghĩa thật sự | Ghi chú |
-|---|---|---|---|
-| `events_processed` | [sequential_eventdispatcher.py:140](../bkitevsim/dispatchers/sequential_eventdispatcher.py#L140), [logical_coProcess.py:367](../bkitevsim/core/logical_coProcess.py#L367) | Số event đã giao cho LP xử lý | Ở dispatcher sync chỉ tăng khi `handle_event` chạy xong. Ở coroutine loop thì tăng cả khi không tìm thấy LP nhận. |
-| `wall_time` | [sequential_eventdispatcher.py:150](../bkitevsim/dispatchers/sequential_eventdispatcher.py#L150), [logical_coProcess.py:476](../bkitevsim/core/logical_coProcess.py#L476) | Thời gian chạy thật (giây), đo bằng `time.perf_counter()` | Đây là thời gian thực, **không phải** thời gian mô phỏng. |
-| `start_time`, `end_time` (trong `stats`) | [sequential_eventdispatcher.py:109](../bkitevsim/dispatchers/sequential_eventdispatcher.py#L109) | Giá trị `perf_counter()` lúc bắt đầu/kết thúc | Tên dễ nhầm với `end_time` của simulation. Đừng dùng làm sim time. |
-| `coroutines_scheduled`, `context_switches` | [logical_coProcess.py:110-111](../bkitevsim/core/logical_coProcess.py#L110-L111) | — | **Luôn bằng 0.** `context_switches` không được tăng ở đâu cả. `coroutines_scheduled` chỉ tăng trong `_run_ready_coroutines()`, mà hàm này không được gọi. Chạy thử log ra `Switches: 0`. **Không dùng được.** |
-| Thời điểm mô phỏng lúc dừng | `dispatcher.current_time` | Timestamp của event cuối được xử lý | Không nằm trong `stats`, phải tự đọc attribute. |
-| Thống kê theo LP | `Simulation.get_statistics()` → `lp_statistics` ([simulation.py:269](../bkitevsim/core/simulation.py#L269)) | Gọi `get_statistics()` của từng LP nếu có | Mỗi app tự định nghĩa. Ví dụ các sample đếm `compute_count`, `messages_sent`, `messages_received`. Scenario network đếm `received/delivered/dropped/pushed/processed`. |
-
-**Kết luận:** muốn có W, L, ρ… thì phải tự gắn bộ đếm vào state của LP và trả ra qua `get_statistics()`. Cách làm này giống pattern các sample đang dùng (xem mục 3.3).
-
----
-
-## 3. Metrics
-
-### 3.1 Metric của hệ thống hàng đợi
-
-Gọi `T` là thời gian quan sát (sim time, sau khi bỏ warm-up), `N(t)` là số khách trong hệ thống tại thời điểm `t`.
-
-| Ký hiệu | Tên | Cách tính từ mô phỏng | Áp dụng cho |
-|---|---|---|---|
-| **W** | Thời gian lưu lại hệ thống (response time) | Trung bình của `t_rời − t_đến` trên các khách đã rời | Tất cả |
-| **Wq** | Thời gian chờ trong hàng | Trung bình của `t_bắt_đầu_phục_vụ − t_đến` | Tất cả (M/M/∞ và M/M/n/n thì Wq = 0, dùng để kiểm tra) |
-| **L** | Số khách trung bình trong hệ thống | `(1/T)·∫N(t)dt`, tính theo diện tích, **không** lấy trung bình mẫu | Tất cả |
-| **Lq** | Số khách trung bình đang chờ | Như L nhưng chỉ đếm khách trong hàng | Tất cả |
-| **U** (ρ) | Hiệu suất server | `tổng thời gian bận / (c·T)` | Tất cả, riêng M/M/∞ thì đo số server bận trung bình |
-| **X** | Throughput | `số khách rời / T` | Tất cả |
-| **P_block** | Xác suất bị từ chối | `số khách bị drop / số khách đến` | M/M/1/K, M/M/n/n, M/M/c/K |
-| **P_wait** | Xác suất phải chờ | `số khách phải xếp hàng / số khách được nhận` | M/M/c, M/M/c/K |
-| W_p95, L_max | Phân vị 95% của W, hàng dài nhất | Lưu danh sách W rồi lấy percentile | Tùy chọn, để xem đuôi phân phối |
-
-Trong ngữ cảnh async, W chính là **độ trễ end-to-end của một message**, P_block là **tỉ lệ mất message**, còn U cho biết **worker có bị quá tải không**.
-
-**Công thức lý thuyết để validate** (đặt `a = λ/μ`, `ρ = λ/(cμ)`):
-
-| Mô hình | Công thức chính |
-|---|---|
-| M/M/1 | `L = ρ/(1−ρ)`, `W = 1/(μ−λ)`, `Wq = ρ/(μ−λ)`, cần ρ < 1 |
-| M/M/1/K | `P_K = (1−ρ)ρ^K / (1−ρ^(K+1))` (ρ ≠ 1), `λ_eff = λ(1−P_K)` |
-| M/M/∞ | `L = a`, `W = 1/μ`, `Wq = 0` |
-| M/M/n/n | `P_block = B(n,a)` (Erlang B), tính đệ quy `B(0)=1`, `B(k) = a·B(k−1) / (k + a·B(k−1))` |
-| M/M/c | `P_wait = C(c,a) = c·B / (c − a(1−B))` với `B = B(c,a)`; `Wq = C/(cμ − λ)` |
-| M/M/c/K | `p0 = [Σ_{n=0}^{c−1} aⁿ/n! + (a^c/c!)·Σ_{n=c}^{K} ρ^(n−c)]⁻¹`, `P_K = a^K/(c!·c^(K−c))·p0` |
-
-Ngoài ra còn kiểm tra nhanh bằng **định luật Little**: `L ≈ λ_eff·W` và `Lq ≈ λ_eff·Wq`. Định luật này đúng cho mọi mô hình nên rất tiện để verify code.
-
-### 3.2 Metric của simulator
-
-| Metric | Cách tính | Dùng để làm gì |
-|---|---|---|
-| `events_processed` | Có sẵn | Kiểm tra nhanh, ví dụ M/M/1 chạy đủ lâu thì ≈ 2 × số khách (ARRIVAL + DEPARTURE) |
-| `wall_time` | Có sẵn | Thời gian chạy một lần |
-| Event rate | `events_processed / wall_time` | So tốc độ giữa các dispatcher và các giá trị `bucket_width` |
-| Tỉ lệ sim/real | `T / wall_time` | Ước lượng chạy hết bộ thí nghiệm tốn bao lâu |
-
-### 3.3 Đo trong code như thế nào
-
-Không cần sửa framework. Chỉ cần làm ba việc trong LP của mình:
-
-1. **Mang thời điểm đến theo khách**: bỏ `arrival_time` vào `payload` của event, hoặc lưu trong hàng đợi của LP. Lúc khách rời thì `W = now − arrival_time`.
-2. **Tích diện tích cho L và U**: mỗi lần `handle_event`, trước khi đổi state thì cộng `N·(now − t_last)` vào `area_n`, cộng `(now − t_last)` vào `busy_time` nếu đang bận.
-3. **Chốt ở `finalize()`**: dispatcher gọi `finalize()` cho mọi LP khi kết thúc ([sequential_eventdispatcher.py:146-147](../bkitevsim/dispatchers/sequential_eventdispatcher.py#L146-L147)). Ở đây cộng nốt đoạn diện tích từ event cuối tới `end_time`.
-
-Đoạn code rút gọn (dùng LP sync + `SequentialEventDispatcher`):
-
-```python
-def _accumulate(self, now):
-    s = self.state
-    dt = now - s.t_last
-    s.area_n += self._n() * dt          # ∫N(t)dt
-    if s.busy:
-        s.busy_time += dt
-    s.t_last = now
-
-def handle_event(self, ev):
-    now = ev.timestamp
-    self._accumulate(now)               # luôn tích diện tích TRƯỚC khi đổi state
-    if ev.event_type == "ARRIVAL":
-        self.send_event(Event(now + self.rng.expovariate(self.lam), self.lp_id, self.lp_id, "ARRIVAL"))
-        ...                             # rảnh thì phục vụ luôn, bận thì vào hàng / drop nếu đầy
-    else:  # DEPARTURE
-        self.state.sum_w += now - ev.payload["arrival"]
-        ...
-
-def finalize(self):
-    self._accumulate(self.end_time)
+```text
+Clients (gamma = 8) -> S1 Network M/M/inf -> S2 Gateway M/M/4/4 -> Router
+    -> p     -> S3 Main pool M/M/c/K ---\
+    -> 1 - p -> S4 Fallback M/M/1/10 ---+-> S5 Database M/M/1 -> S6 Audit logger M/M/1 -> Response
 ```
 
-**Chạy thử** một prototype M/M/1 viết theo cách trên, với λ = 0.8, μ = 1, T = 20 000, 1 replication, seed = 1:
+Every station has the service rate mu = 10 per server. The study factors are the number of S3 servers c in {1, 2}, the S3 capacity K in {5, 10, 20} and the routing probability p in {0.5, 0.7, 0.8, 0.9}, which gives 24 configurations with R = 30 replications each.
 
-| | W | Wq | L | U | X |
-|---|---|---|---|---|---|
-| Lý thuyết | 5.000 | 4.000 | 4.000 | 0.800 | 0.800 |
-| Mô phỏng, `bucket_width = 32` | 4.834 | 3.828 | 3.854 | 0.802 | 0.797 |
-| Mô phỏng, `bucket_width = 1.0` (mặc định) | **−157.5** | **−158.5** | **−68.6** | 0.819 | 0.737 |
+Sources used in this document:
 
-Dòng thứ hai khớp lý thuyết, sai lệch nằm trong mức dao động của một lần chạy. Dòng thứ ba ra **W âm**, do lỗi của LadderQueue (giải thích ở mục 4.3). Đây là lý do `bucket_width` phải được xem là một tham số của workload.
+- Code: [models/queueing.py](../models/queueing.py), [models/queue_theory.py](../models/queue_theory.py), [scenarios/course_registration_network.py](../scenarios/course_registration_network.py), [scenarios/course_registration_study.py](../scenarios/course_registration_study.py), [scenarios/course_registration_verification.py](../scenarios/course_registration_verification.py), [scenarios/single_queue.py](../scenarios/single_queue.py) and the files in [tests/](../tests/).
+- Data: [results/course_registration_study.json](../results/course_registration_study.json) and [results/course_registration_verification.json](../results/course_registration_verification.json). No new simulation was run for this document. Derived values (confidence intervals, counts, theory values) were computed with read-only Python snippets on these files and on `network_theory()` in the verification script.
 
-### 3.4 Lưu ý khi đo
+## 2. Workload model
 
-- **Warm-up:** hệ thống bắt đầu ở trạng thái rỗng, nên giai đoạn đầu không đại diện cho trạng thái ổn định. Bỏ khoảng 10% thời gian đầu, hoặc vẽ W theo thời gian rồi chọn điểm cắt. Muốn bỏ warm-up thì reset các bộ đếm khi `now` vượt `T_warmup`.
-- **Replication:** mỗi cấu hình chạy ít nhất 5–10 lần với seed khác nhau. Báo cáo giá trị trung bình kèm khoảng tin cậy 95% (`mean ± t·s/√n`).
-- **Khách còn lại lúc kết thúc** không được tính vào W/Wq vì chưa rời hệ thống. T đủ lớn thì ảnh hưởng không đáng kể.
-- **ρ gần 1** (M/M/1 với ρ = 0.95) hội tụ rất chậm, nên cần T lớn hơn hẳn các mức tải khác.
+The workload is the stream of requests offered to the network and the amount of work each request brings to each station.
 
----
+| Element | Specification | Where it is set in the code |
+| --- | --- | --- |
+| External arrivals | Poisson process with rate gamma = 8 requests per time unit, entering S1. The rate counts every request, including requests that are lost later at S2, S3 or S4. | `NetworkConfig.arrival_rate = 8.0` |
+| Service times | Exponential with rate mu = 10 (mean 0.1) at every station and every server | `NetworkConfig.service_rate = 10.0` |
+| Routing | After S2, each request goes to S3 with probability p and to S4 with probability 1 - p, independently of all other requests | `Router.handle_event`, `NetworkConfig.main_probability` |
+| Independence | Interarrival times, service times at each station and routing decisions are drawn from separate random number generators (Section 3) | `PoissonSource`, `QueueStation`, `Router` |
+| Queue discipline | FCFS wherever waiting is allowed. When a service completion and an arrival have the same timestamp, the completion is processed first and frees capacity before the arrival is tested. | `SERVICE_COMPLETION_PRIORITY = -1` in `models/queueing.py` |
 
-## 4. Workload
+The workload is the same in all 24 configurations. Only c, K and p change, so any difference in the responses comes from the study factors and from sampling variation.
 
-### 4.1 Workload của các sample hiện có
+Offered load per station at the baseline (c = 1, K = 10, p = 0.8). Source: `network_theory(NetworkConfig())` in `scenarios/course_registration_verification.py`, which applies `queue_theory()` station by station with the admitted rate of the previous stage.
 
-Tụi mình chạy cả 3 sample (`python -m ...`) để xem thực tế chúng làm gì:
+| Station | Arrival rate lambda_i | Offered load per server lambda_i / (c_i mu) | Design value |
+| --- | ---: | ---: | ---: |
+| S1 Network | 8.0000 | not defined (unlimited servers); mean busy servers 0.8 | n/a |
+| S2 Gateway (4 slots) | 8.0000 | 0.2000 | 0.20 |
+| S3 Main pool | 6.3509 | 0.6351 | 0.64 |
+| S4 Fallback | 1.5877 | 0.1588 | 0.16 |
+| S5 Database | 7.9137 | 0.7914 | 0.79 |
+| S6 Audit logger | 7.9137 | 0.7914 | 0.79 |
 
-| Sample | Workload | Kết quả chạy |
-|---|---|---|
-| `apps/synchronous_sequential_app.py` | 4 LP nối vòng. Mỗi LP chạy `COMPUTE` (xử lý 0.05) rồi gửi `MESSAGE` cho LP kế tiếp và tự hẹn `COMPUTE` mới sau `lookahead = 0.1`. `max_computes = 5`, `end_time = 0.3`. | 12 event, **dừng ở t = 0.15**. Theo thiết kế phải chạy tới 0.3, nhưng `0.15 + 0.05 + 0.1 = 0.30000000000000004 > 0.3` do lỗi số thực, nên event ở "0.3" bị cắt. |
-| `apps/distributed_sequential_app.py` | Giống trên, nhưng LP là coroutine và nhận `MESSAGE` thì hẹn thêm `MSG_PROCESSED` sau 0.02. `end_time = 0.4`. | 24 event. App ghi `dispatcher="distributed_sequential"`, nhưng vì LP là `BkSysCoLogicalProcess` nên `Simulation` **tự chuyển sang `BkSysCoEventLoop`** ([simulation.py:175](../bkitevsim/core/simulation.py#L175)). `DistributedEventDispatcher` thực ra không được dùng. |
-| `scenarios/coroutine_network_sim.py` | 5 request HTTP đến ở thời điểm **cố định** 0.05, 0.12, 0.20, 0.30, 0.40. Socket đẩy sang App sau 0.001, App gửi ACK lại sau 0.001. | 15 event (5 NETWORK_DATA + 5 APP_DATA + 5 APP_ACK), `dropped = 0`. |
+The theory code agrees with the design values after rounding. S5 and S6 are the most loaded stations. Their arrival rate cannot exceed gamma = 8 < mu = 10, so both stations are stable in every configuration.
 
-Nhận xét:
-- Cả 3 workload đều **tất định** (không có ngẫu nhiên) và rất nhỏ, chỉ để demo API.
-- Trong scenario network, socket nhận xong là `pop` khỏi buffer ngay ([coroutine_network_sim.py:157](../scenarios/coroutine_network_sim.py#L157)), còn App xử lý gần như tức thì. Vì vậy **không bao giờ có hàng đợi thật** và `max_buffer_size = 10` không bao giờ bị chạm tới. Muốn dùng scenario này làm M/M/1/K thì phải thêm thời gian phục vụ ngẫu nhiên và chỉ lấy message khỏi buffer khi App xử lý xong.
+## 3. Workload generation in the code
 
-→ Các sample **không dùng được làm workload đánh giá hiệu năng**. Tụi mình cần workload ngẫu nhiên như mục 4.2.
+Arrivals are generated by `PoissonSource` in [models/queueing.py](../models/queueing.py). Its coroutine draws an exponential interarrival time, schedules a `GENERATE` event to itself at the next arrival time, waits for that event, and then sends an `ARRIVAL` event carrying a new `Request` object to S1. The source stops when the next arrival time would exceed `duration`. In the network, `RequestSource` extends `PoissonSource` and registers each request with the client LP (`ResultSink`), which creates one future per request.
 
-### 4.2 Workload đề xuất
+Each LP has its own random number generator:
 
-**Mô hình tải:**
-- Arrival: quá trình Poisson với tốc độ λ, tức interarrival ~ Exponential(λ), sinh bằng `random.Random(seed).expovariate(λ)`.
-- Service: Exponential(μ). Tụi mình **cố định μ = 1** (thời gian phục vụ trung bình 1 đơn vị) và thay đổi λ để đổi mức tải. Như vậy kết quả đọc thẳng ra theo "đơn vị thời gian phục vụ".
-- Mỗi LP dùng một `random.Random(seed)` riêng để chạy lại ra đúng kết quả cũ.
+| LP | Generator | LP id (`course_registration_network.py`) |
+| --- | --- | --- |
+| Source | `random.Random(seed)` | 0 |
+| Station S1 to S6 | `random.Random(seed + 1009 * lp_id)` | 1, 2, 4, 5, 6, 7 |
+| Router | `random.Random(seed + 1009 * lp_id)` | 3 |
 
-**Tham số workload và tham số hệ thống:**
+Per-run seeds in the factorial study come from `study_cases()` in [scenarios/course_registration_study.py](../scenarios/course_registration_study.py): `random.Random(42).sample(range(2**52), 24 * (3 + 30))` draws 792 distinct seeds, three pilot seeds and thirty measured seeds per configuration. The seed of every measured run is stored in `configurations[i].runs[j].config.seed` and the seed of every pilot in `configurations[i].warmup_selection.candidates[k].pilots[m].seed` of the study JSON. The test `test_default_design_covers_factors_with_distinct_recorded_seeds` checks that all 792 seeds are distinct and reproducible.
 
-| Tham số | Loại | Giá trị dự kiến |
-|---|---|---|
-| λ (tốc độ đến) | workload | theo bảng bên dưới |
-| μ (tốc độ phục vụ) | hệ thống | 1.0 |
-| c (số server) | hệ thống | 1, 2, 4 (n = 1, 2, 5, 10 cho M/M/n/n) |
-| K (sức chứa) | hệ thống | 5, 10, 20 |
-| T (`end_time`) | thí nghiệm | 20 000 (với ρ = 0.95 thì 100 000) |
-| T_warmup | thí nghiệm | 10% của T |
-| Số replication | thí nghiệm | 10, seed 1..10 |
-| `bucket_width` | simulator | ≥ T/1024, xem mục 4.3 (T = 20 000 thì chọn 32) |
-| Dispatcher | simulator | `sequential` (LP sync) |
+Because every configuration uses its own seeds, the study does not use common random numbers. Differences between two configurations therefore include the full sampling variation of both, and the confidence intervals in Section 7 are computed per configuration, not on paired differences.
 
-**Mức tải theo từng mô hình:**
+The verification runs draw seeds in the same way from `random.Random(2026)` for the standalone and Jackson cases and from `random.Random(2027)` for the follow-up runs (`reference_settings.seed` and `follow_up.settings.seed` in the verification JSON).
 
-| Mô hình | Thay đổi | Giá trị | Muốn thấy gì |
-|---|---|---|---|
-| M/M/1 | ρ = λ | 0.3, 0.5, 0.7, 0.8, 0.9, 0.95 | W tăng vọt khi ρ → 1 |
-| M/M/1/K | K × ρ | K ∈ {5, 10, 20}, ρ ∈ {0.5, 0.9, 1.2} | P_block theo K. ρ > 1 vẫn ổn định vì hàng hữu hạn. |
-| M/M/∞ | a = λ | 1, 5, 10 | L = a, Wq = 0 (kiểm tra tính đúng) |
-| M/M/n/n | n × a | n ∈ {1, 2, 5, 10}, a ∈ {0.5n, 0.8n, 1.0n} | So P_block với Erlang B |
-| M/M/c | c × ρ | c ∈ {1, 2, 4}, ρ ∈ {0.5, 0.8, 0.9} | Cùng ρ thì c lớn có Wq nhỏ hơn hay không |
-| M/M/c/K | c × K | c = 2, K ∈ {4, 10}, ρ ∈ {0.8, 1.2} | Đánh đổi giữa W và P_block |
-| Mạng hàng đợi | λ vào, μ từng node | Topology như Figure 1 của đề (I/O → CPU → Disk/Printer, có vòng lặp) | Tìm nút cổ chai (node có U cao nhất) |
+## 4. Verification workloads
 
-Có thể gom lại thành 3 mức cho dễ trình bày: **nhẹ** (ρ ≈ 0.3–0.5), **trung bình** (ρ ≈ 0.7–0.8), **nặng** (ρ ≥ 0.9, hoặc > 1 với hàng hữu hạn).
+Besides the study workload, the group uses four smaller workloads to verify the simulator.
 
-### 4.3 Ràng buộc từ code khi chọn workload
+1. Deterministic M/M/1/2 trace. The test `test_fcfs_rejection_and_completion_at_the_horizon` in [tests/test_single_queue.py](../tests/test_single_queue.py) replaces the random draws with fixed values. It does not use the literal times of design Table 7. It uses the Table 7 trace with every time multiplied by 1.25, so that all times are exact in binary floating point: arrivals at 0, 0.125, 0.1875 and 0.375; service times 0.25, 0.25 and 0.125 (the lost third request draws no service time); observation window [0, 0.625]. The test checks three completions and one rejection, response times [0.25, 0.375, 0.25], waiting times [0, 0.125, 0.125], L = 1.4, Lq = 0.4 and P_block = 0.25. These are the Table 7 results scaled by the same factor: L and P_block are unchanged, and the mean response time 0.2917 equals 1.25 x 0.233.
+2. Single request through an empty network. The test `test_empty_network_trace_contains_five_services` in [tests/test_course_registration_network.py](../tests/test_course_registration_network.py) sends one request at t = 0.25 with p = 1 and fixes every service time at 0.125. It checks that the request is served at S1, S2, S3, S5 and S6 in that order and that its response time is 5 x 0.125 = 0.625. The five service times are identical, so the test checks the sum but cannot detect a station that uses another station's service time.
+3. Six standalone models at lambda = 8, mu = 10 (design Table 8): M/M/1, M/M/1/10, M/M/inf, M/M/4/4, M/M/2 and M/M/2/10, run by `scenarios/single_queue.py` with warm-up 100, end time 1,000 and 30 replications. Source: `tables["8"]` of the verification JSON. 17 of the 21 exact reference values lie inside their 95% intervals. A follow-up with end time 4,000 for the two affected models placed 6 of 7 values inside their intervals (`follow_up.rows`).
+4. Jackson variant (design Table 9): the same network with unlimited buffers at S2, S3 and S4 (`NetworkConfig(unlimited_buffers=True)`), warm-up 100, end time 1,000, 30 replications. Source: `tables["9"]`. All 27 comparisons lie inside their 95% intervals.
 
-Đây là những thứ tìm ra khi đọc và chạy code. Chọn workload mà không để ý là kết quả sai.
+The baseline network is also compared with design Table 3 using the 30 baseline runs of the study (`tables["3"]`). All 11 exact values at S1 and S2 lie inside their intervals. The 27 values for S3 to S6 are decomposition approximations and are not expected to match exactly.
 
-1. **`bucket_width` phải đủ lớn so với thời gian mô phỏng (quan trọng nhất).**
-   LadderQueue chỉ có `num_buckets = 1024` bucket xoay vòng ([ladder_queue.py:72](../bkitevsim/queues/ladder_queue.py#L72): `int(timestamp / bucket_width) % num_buckets`). Khi `timestamp / bucket_width ≥ 1024`, event bị "quấn" về bucket nhỏ và **pop ra sai thứ tự**. Thử với `bucket_width = 1.0`: push các event t = 500, 1025, 3, 1023.9 thì pop ra theo thứ tự `1025, 3, 500, 1023.9`. Hậu quả là W âm như bảng ở mục 3.3.
-   → Quy tắc: **`bucket_width > (timestamp lớn nhất có thể) / 1024`**, nên chừa dư vì event ARRIVAL kế tiếp có thể nằm sau `end_time`. `num_buckets` không chỉnh được qua `SimulationOptions`, chỉ chỉnh được `bucket_width`.
-   Scenario network đang dùng `bucket_width = 0.001` nên chỉ an toàn tới t ≈ 1.024. Nếu tăng `end_time` của scenario này thì cũng dính lỗi.
-2. **`end_time` bị so bằng số thực.** Dispatcher dừng khi gặp event có `timestamp > end_time` ([sequential_eventdispatcher.py:121](../bkitevsim/dispatchers/sequential_eventdispatcher.py#L121)). Cộng dồn số thực có thể làm event "đúng biên" bị cắt, như ví dụ sample sync ở trên. Với workload ngẫu nhiên thì không sao, nhưng khi test tất định nên để `end_time` dư một chút.
-3. **Không truyền được `end_time` vào model qua `create_lp`.** `Simulation.create_lp` tự bỏ các tham số tên `model`, `end_time`, `dispatcher` ([simulation.py:130-131](../bkitevsim/core/simulation.py#L130-L131)). Muốn LP biết T để chốt diện tích trong `finalize()` thì đặt tên khác (ví dụ `horizon`).
-4. **Có LP coroutine là dispatcher luôn thành `BkSysCoEventLoop`**, bất kể `SimulationOptions.dispatcher` ghi gì. Nếu muốn so `sequential` với `distributed_sequential` thì phải dùng LP sync.
-5. **Event trùng timestamp được xử lý theo thứ tự push (FIFO)**, nhờ `_entry_count` trong LadderQueue ([ladder_queue.py:100](../bkitevsim/queues/ladder_queue.py#L100)), đã chạy thử để xác nhận. Điều này hợp với kỷ luật FCFS.
-6. **Framework không chặn event "về quá khứ".** Dispatcher không kiểm tra `timestamp ≥ current_time`, nên LP phải tự đảm bảo mọi event mới có `timestamp ≥ now`.
-7. **Không dùng tham số `timeout` của `wait_for`/`wait_for_event`.** Timeout tính theo **giây thật** chứ không phải sim time ([logical_coProcess.py:209](../bkitevsim/core/logical_coProcess.py#L209)). Hơn nữa khi hết hạn, code `raise EVENT_TIMEOUT_ERROR` ([logical_coProcess.py:219](../bkitevsim/core/logical_coProcess.py#L219)), mà tên này không được định nghĩa, nên sẽ văng `NameError`.
+## 5. Run controls
 
----
+| Control | Value | Source in the code |
+| --- | --- | --- |
+| End time T_end | 1,000 time units | `--duration`, `design.duration` in the study JSON |
+| Measured replications R | 30 per configuration | `--replications` |
+| Pilot replications | 3 per configuration, with their own seeds | `--pilot-replications` |
+| Warm-up candidates | 0, 25, 50, 100, 200 (fractions 0, 0.025, 0.05, 0.1, 0.2 of T_end) | `DEFAULT_WARMUP_FRACTIONS` |
+| Warm-up tolerance | 2% relative | `--warmup-tolerance` |
+| Event queue bucket width | 0.1 | `run_once()` |
 
-## 5. Tóm tắt
+Warm-up selection. `run_case()` runs each pilot once with warm-up 0 and records the entry time and end-to-end response time of every completed request. For each candidate cutoff it averages the response times of requests that entered after the cutoff, and then averages over the three pilots. `select_warmup()` chooses the earliest cutoff for which that mean and all later means stay within 2% of the mean at the last cutoff. The same pilot runs are reused for every cutoff, so the comparison between cutoffs is paired.
 
-- Framework chỉ cho sẵn `events_processed` và `wall_time`. Hai số `coroutines_scheduled` và `context_switches` luôn bằng 0.
-- Metric hàng đợi (W, Wq, L, Lq, U, X, P_block, P_wait) phải tự đo trong LP. Cách đo ở mục 3.3 đã được thử với M/M/1 và cho kết quả khớp lý thuyết.
-- Workload chính là Poisson/Exponential với μ = 1, thay λ, c, K theo bảng ở mục 4.2. Mỗi cấu hình chạy 10 replication và bỏ 10% warm-up.
-- **Nhớ đặt `bucket_width ≥ T/1024`**, nếu không LadderQueue trả event sai thứ tự và mọi metric đều sai.
+Warm-up chosen per configuration (source: `configurations[i].warmup_selection.chosen`):
+
+| Chosen T_w | Configurations | (c, K, p) |
+| ---: | ---: | --- |
+| 0 | 19 | all others |
+| 50 | 3 | (1, 20, 0.7), (1, 20, 0.8), (2, 10, 0.8) |
+| 100 | 2 | (2, 10, 0.5), (2, 10, 0.9) |
+
+The stability condition was met in all 24 configurations (`stability_met` is true everywhere).
+
+Baseline pilot means per cutoff (source: `warmup_selection.candidates` of the configuration c = 1, K = 10, p = 0.8):
+
+| Cutoff | Mean W over 3 pilots | Difference from the cutoff-200 mean |
+| ---: | ---: | ---: |
+| 0 | 1.3558 | +0.98% |
+| 25 | 1.3603 | +1.32% |
+| 50 | 1.3515 | +0.66% |
+| 100 | 1.3363 | -0.48% |
+| 200 | 1.3426 | 0 |
+
+All differences are below the 2% tolerance, so the rule selects T_w = 0. The differences also have no consistent direction and are smaller than the pilot noise: at cutoff 0 the three pilot means are 1.3926, 1.3657 and 1.3092, with a standard deviation of 0.0426 and a standard error of the three-pilot mean of 0.0246 (1.81% of the mean). The pilot mean at cutoff 0 is also 2.5% below the mean of the 30 measured runs (1.3906). With three pilots, a transient that shifts the whole-run mean by less than about 2% cannot be distinguished from sampling variation, which is why T_w = 0 is selected in most configurations. Over all 24 configurations, the largest difference between any cutoff mean and the cutoff-200 mean is 2.6%.
+
+The selection uses only the end-to-end response time. The code does not record per-station response times by entry time, so the design's expectation that S5 and S6, the most loaded stations, have the longest transient is not measured directly by the current code or data. This document makes no claim about the transient length of individual stations.
+
+Confidence intervals. Every 95% interval is computed as
+
+```text
+mean +/- 1.96 * s / sqrt(R)
+```
+
+where s is the sample standard deviation of the per-run values and R is the number of replications (`summarize_replications()` in `course_registration_network.py` and `compare()` in `course_registration_verification.py`). This is the method of independent replications in Jain (1991), Section 25.5.1, p. 431, which uses the normal quantile z(1 - alpha/2) and requires the Student t quantile only when the number of replications is below 30. With R = 30, the normal quantile 1.96 is consistent with the design.
+
+## 6. Metrics
+
+### 6.1 Primary end-to-end metrics
+
+| Metric | Symbol | Computed in the code as | Target | Class |
+| --- | --- | --- | --- | --- |
+| Mean response time | W | Mean of (completion time at S6 - entry time) over requests that entered and completed inside the observation window | at most 1.35 | Lower is better |
+| Throughput | X | Completions at S6 inside the window divided by the window length | at least 7.6 | Higher is better |
+| Loss probability | P_loss | Rejections at S2, S3 or S4 inside the window divided by external arrivals inside the window (network `P_block`) | at most 1% | Lower is better |
+
+The targets are fixed in `TARGETS` in `course_registration_study.py`, and `evaluate_targets()` compares the configuration means with them using inclusive thresholds. In steady state, X = gamma (1 - P_loss), so the loss target (at most 1%) already implies X >= 7.92 and is stricter than the throughput target. Over a finite window, the code checks the exact form of this identity through the conservation count in Section 6.4.
+
+### 6.2 Supporting metrics per station
+
+Each `QueueStation.metrics()` call returns, for its station:
+
+| Metric | Meaning |
+| --- | --- |
+| L, Lq | Time-average number at the station and number waiting |
+| W, Wq | Mean response time and mean waiting time at the station |
+| X | Completions per time unit |
+| P_block | Rejections divided by arrivals at the station (non-zero only at S2, S3 and S4) |
+| U | Mean busy servers divided by the number of servers; `None` for S1, which has unlimited servers |
+| B_mean | Mean number of busy servers |
+| arrivals, completed, blocked, warmup_population, unfinished | Counts used by the conservation check |
+
+At the network level, L and Lq are sums over the stations, Wq is the mean over completed requests of the total waiting time across all stations, U is the busy time of S2 to S6 divided by their total number of servers, and B_mean includes S1.
+
+### 6.3 Measurement rules as coded
+
+- Observation window: `in_observation_window()` in `models/queueing.py` uses (T_w, T_end] when T_w > 0 and [0, T_end] when T_w = 0.
+- Delay cohorts: a station records a response time when a request completes inside the window and arrived at that station inside the window, and a waiting time when the request both arrived and started service inside the window. The end-to-end W uses requests whose entry time and completion time are both inside the window.
+- Losses: a rejection is emitted at the same timestamp as the arrival that finds the station full. It is counted when that timestamp is inside the window, at the station that refused the request, and at the network level by `ResultSink`. Lost requests are excluded from all delay averages.
+- Unfinished requests: requests still waiting or in service at T_end are counted in `unfinished`. They are not given a zero response time, and their futures are cancelled at shutdown.
+- Time averages: `_integrate()` multiplies the current number waiting and the current number in service by the elapsed time since the previous event, clipped to the window, and `metrics()` closes the last interval at T_end. L, Lq, U and B_mean are therefore time-weighted areas, not averages of states observed at event times.
+
+### 6.4 Checks performed after every run
+
+- At every station, `metrics()` raises an error unless `arrivals + warmup_population = completed + blocked + unfinished`.
+- For the network, `run_once()` raises an error unless the station counts agree with the client counts and `observed_arrivals + warmup_population = completed + blocked + unfinished`.
+- The scheduler raises `CausalityError` if an event is dispatched or sent with a timestamp earlier than the scheduler clock or the clock of the sending or receiving LP.
+- `ResultSink` raises an error if a request receives a second outcome.
+- When an event log is requested, `verify_event_log()` also checks the order of every request's events and its route. This check runs only in traced runs, not in the study runs.
+
+Little's law and the utilization identity U = X / (c mu) from the design's verification plan are not checked automatically by the code. They can be checked from the stored metrics.
+
+## 7. Results relevant to the metrics
+
+All values in this section are computed from the 30 per-run values in `configurations[i].runs[j].network` of the study JSON, with half-width 1.96 s / sqrt(30). They reproduce `summary.network` and `summary.network_95pct_halfwidth` exactly. Theory values come from `network_theory()`, which reproduces design Table 16 for all 24 configurations to the printed precision.
+
+Configurations that meet all three targets:
+
+| Rule | Count | Source |
+| --- | ---: | --- |
+| Decomposition theory (design Table 16) | 12 | `network_theory()` |
+| Simulation, configuration means | 14 | `summary.all_targets_met` |
+| Simulation, whole 95% interval on the passing side of every target | 12 | computed |
+| Simulation, at least one interval contains its threshold and no target clearly fails | 3 | computed |
+| Simulation, at least one target clearly fails | 9 | computed |
+
+The 12 configurations that pass under the interval rule are not the same 12 as in the theory: (2, 5, 0.8) passes in the simulation but not in theory, and (1, 20, 0.5) passes in theory but is undecided in the simulation.
+
+Configurations where the mean-based verdict differs from the theory:
+
+| (c, K, p) | Simulated W | Theory W | Simulated P_loss | Theory P_loss | Mean verdict | Theory verdict |
+| --- | --- | ---: | --- | ---: | --- | --- |
+| (1, 10, 0.7) | 1.3432 +/- 0.0288 | 1.362 | 0.838% +/- 0.052% | 0.85% | pass | fail (W) |
+| (2, 5, 0.8) | 1.2596 +/- 0.0212 | 1.272 | 0.945% +/- 0.051% | 1.03% | pass | fail (P_loss) |
+
+- (1, 10, 0.7): the W interval [1.3143, 1.3720] contains both the limit 1.35 and the theory value 1.362. The simulation and the theory agree within sampling error. The verdicts differ only because the simulated mean happens to fall below the limit.
+- (2, 5, 0.8): the loss interval [0.894%, 0.996%] lies entirely below both the limit and the theory value of 1.034%. Splitting the loss by the station that refused the request (`runs[j].blocked_by_station`), the gateway contributes 0.725% +/- 0.041% against an exact value of 0.768%, and the main pool contributes 0.220% +/- 0.023% against a decomposition value of 0.266%. The main-pool part is a real approximation error. The decomposition treats the stream leaving the gateway as Poisson, but the gateway removes requests when it is full, so the stream is smoother and S3 loses fewer requests than predicted. The baseline shows the same direction at S3: simulated blocking 0.368% against 0.392% (`tables["3"]` of the verification JSON). The gateway part is sampling variation, because the M/M/4/4 result is exact. Its interval misses 0.768% by a small margin in this configuration, while the theory value lies inside the gateway interval in 21 of 24 configurations, and the mean gateway blocking over all 720 runs is 0.777% +/- 0.009%.
+
+Across all 24 configurations, the simulated mean W is below the decomposition value, by 0.10% to 4.36%, and the theory value lies inside the simulated W interval in 16 of 24 configurations. For P_loss, the theory value lies inside the interval in 19 of 24 configurations. At the station level the differences go in both directions: at the baseline, S5 has W = 0.4665 against 0.4793 and S6 has W = 0.4918 against 0.4793 (`tables["3"]`). The design expected the simulated delays at S3 to S6 to be slightly lower than the approximation. The data show differences of a few percent in both directions at the station level, with a lower end-to-end W.
+
+Configurations where a 95% interval contains its threshold (thresholds inclusive):
+
+| (c, K, p) | Metric | 95% interval | Threshold | Mean verdict for this metric |
+| --- | --- | --- | ---: | --- |
+| (1, 10, 0.7) | W | [1.3143, 1.3720] | 1.35 | pass |
+| (1, 20, 0.5) | W | [1.3041, 1.3520] | 1.35 | pass |
+| (1, 20, 0.7) | W | [1.3300, 1.3804] | 1.35 | fail |
+| (1, 10, 0.8), baseline | P_loss | [0.967%, 1.088%] | 1% | fail |
+
+No interval for X contains 7.6. For the baseline, the W interval [1.3673, 1.4139] lies entirely above 1.35, so the baseline clearly fails the response-time target. The loss target is not decided by the data: the mean of 1.027% is above 1%, but the interval contains 1%.
+
+## Appendix: Findings about the original framework
+
+The first version of this document (commit 3b05349 on `main`) reviewed the unmodified framework at commit e8a70f8. The findings below were correct for that version. Each has been fixed in the modified framework used on this branch.
+
+| Finding in the original framework | Status |
+| --- | --- |
+| `LadderQueue` computed the bucket index as `int(timestamp / bucket_width) % num_buckets` with 1,024 buckets. Once `timestamp / bucket_width` reached 1,024, later events wrapped into low buckets and were popped out of order. With `bucket_width = 1.0`, events at 500, 1025, 3 and 1023.9 were popped as 1025, 3, 500, 1023.9. | Fixed in the modified framework: [bkitevsim/queues/ladder_queue.py](../bkitevsim/queues/ladder_queue.py) now uses the absolute index `math.floor(timestamp / bucket_width)`. The test `test_events_remain_ordered_past_original_bucket_range` checks the order past the old range. |
+| The `timeout` argument of `wait_for_event` was passed to `asyncio.wait_for`, so it was measured in wall-clock seconds, not simulation time. On expiry the code raised `EVENT_TIMEOUT_ERROR`, a name that was never defined, so a timeout produced a `NameError`. | Fixed in the modified framework: [bkitevsim/core/logical_coProcess.py](../bkitevsim/core/logical_coProcess.py) schedules a deadline at `current_time + timeout` in simulation time and raises the exported `TIMEOUT_ERROR`. The test `test_virtual_timeout_and_inclusive_deadline` covers it. |
+| The dispatcher did not check that a new event's timestamp was not earlier than the current time, so an LP could schedule an event in the past without any error. | Fixed in the modified framework for the coroutine event loop used by this project: [bkitevsim/core/logical_coProcess.py](../bkitevsim/core/logical_coProcess.py) raises `CausalityError` when an event is scheduled before the allowed time, dispatched at a time other than the scheduler clock, or delivered or sent before an LP's clock. `SequentialEventDispatcher` in `bkitevsim/dispatchers/sequential_eventdispatcher.py` still has no such check, but the network does not use it. |
+| The statistics `coroutines_scheduled` and `context_switches` of the coroutine event loop were never incremented and were always 0. | Fixed in the modified framework: both counters are incremented in [bkitevsim/core/logical_coProcess.py](../bkitevsim/core/logical_coProcess.py). |
