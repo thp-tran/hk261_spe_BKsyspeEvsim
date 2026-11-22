@@ -28,6 +28,13 @@ class QueueRunConfig(Protocol):
     def seed(self) -> int: ...
 
 
+def in_observation_window(timestamp: float, config: QueueRunConfig) -> bool:
+    """Use (warmup, duration], including time zero when warm-up is disabled."""
+    if config.warmup == 0:
+        return 0 <= timestamp <= config.duration
+    return config.warmup < timestamp <= config.duration
+
+
 @dataclass
 class Request:
     request_id: int
@@ -64,11 +71,13 @@ class PoissonSource(QueueingLP):
         self.emit(next_time, self.lp_id, "GENERATE")
         return True
 
-    def _send_arrival(self, now: float) -> None:
+    def _send_arrival(self, now: float) -> Request:
         self.next_id += 1
-        if now >= self.config.warmup:
+        if in_observation_window(now, self.config):
             self.observed_arrivals += 1
-        self.emit(now, self.target, "ARRIVAL", Request(self.next_id, now))
+        request = Request(self.next_id, now)
+        self.emit(now, self.target, "ARRIVAL", request)
+        return request
 
     async def coroutine_run(self) -> None:
         now = 0.0
@@ -110,8 +119,11 @@ class QueueStation(QueueingLP):
         self.area_q = 0.0
         self.area_b = 0.0
         self.last_event_time = 0.0
+        self.warmup_population: int | None = None
 
     def _integrate(self, now: float) -> None:
+        if self.warmup_population is None and in_observation_window(now, self.config):
+            self.warmup_population = len(self.active) + len(self.waiting)
         start = max(self.last_event_time, self.config.warmup)
         elapsed = max(0.0, min(now, self.config.duration) - start)
         self.area_q += len(self.waiting) * elapsed
@@ -119,8 +131,12 @@ class QueueStation(QueueingLP):
         self.last_event_time = now
 
     def _start(self, request: Request, now: float) -> None:
+        arrived_at = request.arrivals[self.lp_id]
+        wait = now - arrived_at
         request.starts[self.lp_id] = now
-        request.total_wait += now - request.arrivals[self.lp_id]
+        request.total_wait += wait
+        if in_observation_window(arrived_at, self.config) and in_observation_window(now, self.config):
+            self.wait_samples.append(wait)
         self.active[request.request_id] = request
         self.emit(
             now + self.rng.expovariate(self.service_rate),
@@ -131,14 +147,15 @@ class QueueStation(QueueingLP):
 
     def handle_event(self, event: Event) -> None:
         now = event.timestamp
+        observed = in_observation_window(now, self.config)
         self._integrate(now)
         request: Request = event.payload
         if event.event_type == "ARRIVAL":
             request.arrivals[self.lp_id] = now
-            if now >= self.config.warmup:
+            if observed:
                 self.arrivals += 1
             if self.capacity is not None and len(self.active) + len(self.waiting) >= self.capacity:
-                if now >= self.config.warmup:
+                if observed:
                     self.blocked += 1
                 self.emit(now, self.result_lp, "REJECT", (request, self.lp_id))
             elif self.servers is None or len(self.active) < self.servers:
@@ -148,11 +165,10 @@ class QueueStation(QueueingLP):
         elif event.event_type == "SERVICE_DONE":
             if self.active.pop(request.request_id, None) is None:
                 raise RuntimeError(f"Request {request.request_id} is not in service at {self.lp_id}")
-            if now >= self.config.warmup:
+            if observed:
                 self.completed += 1
-                if request.arrivals[self.lp_id] >= self.config.warmup:
+                if in_observation_window(request.arrivals[self.lp_id], self.config):
                     self.response_samples.append(now - request.arrivals[self.lp_id])
-                    self.wait_samples.append(request.starts[self.lp_id] - request.arrivals[self.lp_id])
             if self.waiting:
                 self._start(self.waiting.popleft(), now)
             kind = "RESPONSE" if self.next_lp == self.result_lp else "ARRIVAL"
@@ -164,6 +180,9 @@ class QueueStation(QueueingLP):
         self._integrate(self.config.duration)
         observed = self.config.duration - self.config.warmup
         b_mean = self.area_b / observed
+        unfinished = len(self.active) + len(self.waiting)
+        if self.arrivals + self.warmup_population != self.completed + self.blocked + unfinished:
+            raise RuntimeError(f"Request conservation failed at station {self.lp_id}")
         return {
             "L": (self.area_q + self.area_b) / observed,
             "Lq": self.area_q / observed,
@@ -176,5 +195,6 @@ class QueueStation(QueueingLP):
             "arrivals": self.arrivals,
             "completed": self.completed,
             "blocked": self.blocked,
-            "unfinished": len(self.active) + len(self.waiting),
+            "warmup_population": self.warmup_population,
+            "unfinished": unfinished,
         }

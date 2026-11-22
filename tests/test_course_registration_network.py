@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from bkitevsim.core import BkSysCoEventLoop, Event
 from bkitevsim.queues import LadderQueue
 from scenarios.course_registration_network import (
+    AUDIT,
     DATABASE,
     GATEWAY,
     MAIN,
@@ -11,9 +13,25 @@ from scenarios.course_registration_network import (
     NetworkConfig,
     QueueStation,
     Request,
+    RequestSource,
     ResultSink,
     run_once,
+    verify_event_log,
 )
+
+
+def register_test_requests(loop, sink, requests):
+    futures = {}
+    wait_for_shutdown = sink.coroutine_run
+
+    async def register_and_wait():
+        for request in requests:
+            futures[request.request_id] = sink.register_request(request)
+        await wait_for_shutdown()
+
+    sink.coroutine_run = register_and_wait
+    loop.register_lp(sink)
+    return futures
 
 
 class QueueStationTests(unittest.TestCase):
@@ -54,8 +72,35 @@ class QueueStationTests(unittest.TestCase):
             station.handle_event(Event(0.01 * i, 0, NETWORK, "ARRIVAL", Request(i, 0.01 * i)))
         self.assertEqual(len(station.active), 20)
         self.assertEqual(len(station.waiting), 0)
-        self.assertEqual(station.metrics()["Wq"], None)  # No departure cohort yet.
-        self.assertEqual(station.metrics()["Lq"], 0)
+        metrics = station.metrics()
+        self.assertIsNone(metrics["W"])
+        self.assertEqual(metrics["Wq"], 0)
+        self.assertEqual(metrics["Lq"], 0)
+
+    def test_waiting_time_includes_service_started_at_horizon(self):
+        config = NetworkConfig(duration=2, warmup=1)
+        loop = BkSysCoEventLoop(end_time=config.duration)
+        station = QueueStation(MAIN, servers=1, capacity=4, service_rate=10, next_lp=SINK, config=config)
+        services = iter((1.0, 0.75, 1.0))
+        station.rng.expovariate = lambda rate: next(services)
+        loop.register_lp(station)
+        requests = [Request(request_id, when) for request_id, when in enumerate((0.25, 0.5, 1.5, 1.75))]
+        futures = register_test_requests(loop, ResultSink(config), requests)
+        for request in requests:
+            loop.schedule_event(Event(request.created_at, 0, MAIN, "ARRIVAL", request))
+
+        loop.run()
+
+        metrics = station.metrics()
+        self.assertEqual(metrics["completed"], 2)
+        self.assertEqual(set(station.active), {2})
+        self.assertEqual([request.request_id for request in station.waiting], [3])
+        self.assertIsNone(metrics["W"])
+        self.assertEqual(metrics["Wq"], 0.5)
+        self.assertEqual(futures[0].result().event_type, "RESPONSE")
+        self.assertEqual(futures[1].result().event_type, "RESPONSE")
+        self.assertTrue(futures[2].cancelled())
+        self.assertTrue(futures[3].cancelled())
 
 
 class EventQueueTests(unittest.TestCase):
@@ -67,15 +112,50 @@ class EventQueueTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.TestCase):
+    def test_main_pool_parameters_leave_other_stations_unchanged(self):
+        settings = {"main_probability": 0, "arrival_rate": 20, "duration": 20, "warmup": 0}
+        baseline = run_once(NetworkConfig(**settings))
+        varied = run_once(NetworkConfig(c=2, capacity=5, **settings))
+
+        self.assertEqual(baseline["stages"], varied["stages"])
+        self.assertEqual(baseline["blocked_by_station"], varied["blocked_by_station"])
+        self.assertIn("S5 Database (M/M/1)", varied["stages"])
+        finite_busy = varied["network"]["B_mean"] - varied["stages"]["S1 Network (M/M/inf)"]["B_mean"]
+        self.assertAlmostEqual(varied["network"]["U"], finite_busy / 9)
+
+    def test_network_loss_uses_rejection_time_inside_observation_window(self):
+        config = NetworkConfig(duration=2, warmup=1)
+        loop = BkSysCoEventLoop(end_time=config.duration)
+        station = QueueStation(GATEWAY, servers=1, capacity=1, service_rate=10, next_lp=SINK, config=config)
+        station.rng.expovariate = lambda rate: 3
+        sink = ResultSink(config)
+        loop.register_lp(station)
+        times = (0.25, 0.75, 1, 1.25, 2)
+        requests = [Request(request_id, 0) for request_id in range(len(times))]
+        futures = register_test_requests(loop, sink, requests)
+        for when, request in zip(times, requests):
+            loop.schedule_event(Event(when, NETWORK, GATEWAY, "ARRIVAL", request))
+
+        loop.run()
+
+        self.assertEqual(station.arrivals, 2)
+        self.assertEqual(station.blocked, 2)
+        self.assertEqual(sink.blocked, 2)
+        self.assertEqual(sink.blocked_by_station, {GATEWAY: 2})
+        self.assertEqual(futures[4].result().event_type, "REJECT")
+        with self.assertRaisesRegex(RuntimeError, "duplicate outcome"):
+            sink.handle_event(futures[4].result())
+
     def test_service_completion_frees_capacity_before_same_time_arrival(self):
         config = NetworkConfig(duration=1, warmup=0)
         loop = BkSysCoEventLoop(end_time=config.duration)
         station = QueueStation(MAIN, servers=1, capacity=1, service_rate=10, next_lp=SINK, config=config)
         station.rng.expovariate = lambda rate: 1
         loop.register_lp(station)
-        loop.register_lp(ResultSink(config))
-        for request_id in (0, 1):
-            loop.schedule_event(Event(request_id, 0, MAIN, "ARRIVAL", Request(request_id, request_id)))
+        requests = [Request(request_id, request_id) for request_id in (0, 1)]
+        register_test_requests(loop, ResultSink(config), requests)
+        for request in requests:
+            loop.schedule_event(Event(request.created_at, 0, MAIN, "ARRIVAL", request))
 
         loop.run()
 
@@ -89,7 +169,10 @@ class NetworkTests(unittest.TestCase):
 
     def test_metrics_remain_physical_on_long_run(self):
         result = run_once(NetworkConfig(duration=250, warmup=25, seed=11))
+        self.assertEqual(result["network"]["blocked"], sum(row["blocked"] for row in result["stages"].values()))
         for row in (result["network"], *result["stages"].values()):
+            self.assertEqual(row["arrivals"] + row["warmup_population"],
+                             row["completed"] + row["blocked"] + row["unfinished"])
             for key in ("L", "Lq", "W", "Wq", "X", "P_block", "B_mean"):
                 if row[key] is not None:
                     self.assertGreaterEqual(row[key], 0, key)
@@ -117,6 +200,36 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(network["Lq"], 0)
         self.assertEqual(gateway["Lq"], 0)
         self.assertAlmostEqual(result["network"]["L"], result["network"]["Lq"] + result["network"]["B_mean"])
+
+    def test_event_log_detects_wrong_route(self):
+        result = run_once(NetworkConfig(duration=20, warmup=5), collect_event_log=True)
+        events = result["event_log"]
+        self.assertEqual(result["trace_verification"], verify_event_log(events))
+        entry = next(entry for entry in events if entry["event"] == "ARRIVAL" and entry["lp_id"] == NETWORK)
+        entry["lp_id"] = DATABASE
+        with self.assertRaisesRegex(RuntimeError, "Invalid event sequence"):
+            verify_event_log(events)
+
+    def test_empty_network_trace_contains_five_services(self):
+        def schedule_one_arrival(source, now):
+            if source.next_id:
+                return False
+            source.emit(0.25, source.lp_id, "GENERATE")
+            return True
+
+        with patch.object(RequestSource, "_schedule_arrival", schedule_one_arrival):
+            with patch("models.queueing.random.Random.expovariate", return_value=0.125):
+                result = run_once(NetworkConfig(duration=1, warmup=0, main_probability=1), collect_event_log=True)
+
+        completed_stations = [entry["lp_id"] for entry in result["event_log"] if entry["event"] == "SERVICE_DONE"]
+        self.assertEqual(completed_stations, [NETWORK, GATEWAY, MAIN, DATABASE, AUDIT])
+        self.assertEqual(result["network"]["W"], 5 * 0.125)
+        self.assertEqual(result["trace_verification"], {"requests": 1, "completed": 1, "rejected": 0, "unfinished": 0})
+
+    def test_jackson_network_uses_unlimited_buffers(self):
+        result = run_once(NetworkConfig(duration=50, warmup=10, unlimited_buffers=True, gateway_servers=1))
+        self.assertEqual(result["network"]["blocked"], 0)
+        self.assertGreater(result["stages"]["S2 Gateway (M/M/n)"]["Lq"], 0)
 
 
 if __name__ == "__main__":

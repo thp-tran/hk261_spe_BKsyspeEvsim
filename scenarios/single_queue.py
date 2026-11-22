@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 from bkitevsim.core import BkSysCoEventLoop
-from models.queueing import PoissonSource, QueueRunConfig, QueueStation
+from models.queueing import PoissonSource, QueueRunConfig, QueueStation, in_observation_window
 
 
 CLIENT, STATION = range(2)
@@ -75,7 +75,7 @@ class QueueClient(PoissonSource):
             if event.event_type == "GENERATE":
                 self._send_arrival(event.timestamp)
                 self._schedule_arrival(event.timestamp)
-            elif event.timestamp >= self.config.warmup:
+            elif in_observation_window(event.timestamp, self.config):
                 self.outcomes[event.event_type] += 1
 
 
@@ -135,7 +135,8 @@ def main() -> None:
         print(json.dumps(results if args.model == "all" else results[args.model], indent=2))
         return
 
-    print(f"Observation window [{args.warmup}, {args.duration}] with lambda={args.lambda_rate}, mu={args.mu}")
+    left_bound = "[" if args.warmup == 0 else "("
+    print(f"Observation window {left_bound}{args.warmup}, {args.duration}] with lambda={args.lambda_rate}, mu={args.mu}")
     print(f"{'Model':12}" + "".join(f"{key:>10}" for key in METRIC_KEYS))
     for result in results.values():
         metrics = (result["metrics"][key] for key in METRIC_KEYS)

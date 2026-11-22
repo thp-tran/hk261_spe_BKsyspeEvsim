@@ -45,13 +45,14 @@ The models use Poisson arrivals, independent exponential service times, and
 FCFS service wherever requests can wait. Capacity includes both waiting
 requests and requests in service. The defaults are `lambda=8`, `mu=10` per
 server, `c=2`, `n=2`, and `K=10`. Set `--lambda-rate`, `--mu`, or `--seed` to
-change the workload. The default observation window is `[100, 1000]`. Set
+change the workload. The default observation window is `(100, 1000]`. Set
 `--duration` and `--warmup` to change it.
 
 The output includes mean population `L`, mean queue length `Lq`, mean response
 time `W`, mean waiting time `Wq`, throughput `X`, blocking probability
-`P_block`, utilization `U`, and mean busy servers `B_mean`. `W` and `Wq` use
-requests that both arrived and completed during the observation window.
+`P_block`, utilization `U`, and mean busy servers `B_mean`. `W` uses requests
+that arrived and completed during the observation window. `Wq` uses requests
+that arrived and started service during the window.
 Utilization is reported as `n/a` for M/M/∞. JSON also includes the seed,
 effective capacity and server count, event count, and request counts.
 
@@ -62,7 +63,7 @@ The six-station scenario runs on the coroutine event loop:
 ```text
 Clients -> S1 Network (M/M/inf) -> S2 Gateway (M/M/n/n) -> Router
     -> S3 Main pool (M/M/c/K) ----\
-    -> S4 Fallback (M/M/1/K) -----+-> S5 Database (M/M/c)
+    -> S4 Fallback (M/M/1/10) ----+-> S5 Database (M/M/1)
                                      -> S6 Audit logger (M/M/1) -> Response
 ```
 
@@ -78,8 +79,10 @@ uv run python -m scenarios.course_registration_network --replications 30 --json
 
 The baseline uses `c=1`, `K=10`, `lambda=8`, and `mu=10` per server. The
 default gateway has `n=4` servers and the main routing probability is `p=0.8`.
-Change them with `--n` and `--p`. Other options include
-`--duration`, `--warmup`, `--seed`, `--c`, `--K`, `--lambda-rate`, and `--mu`.
+`--c` and `--K` configure S3. The fallback has one server and a total capacity
+of 10, and the database has one server and an unlimited waiting queue.
+Set gateway size and routing probability with `--n` and `--p`. Other options
+include `--duration`, `--warmup`, `--seed`, `--lambda-rate`, and `--mu`.
 All rates use the same simulation-time unit. The finite capacities include
 requests in service and waiting. A seeded Poisson source creates arrivals;
 each service duration is sampled independently from an exponential law.
@@ -91,15 +94,69 @@ has priority and frees capacity before the arrival is tested.
 
 The output reports `L`, `Lq`, `W`, `Wq`, `X`, `P_block`, `U`, and `B_mean` for
 each station and the network. `L`, `Lq`, and `B_mean` are time averages over
-`[warmup, duration]`; `W` and `Wq` use completed requests that entered the
-scope during that window. `X` counts completions per observed time unit and
-`P_block` divides rejections by offered arrivals. S1 has no defined utilization
+the observation window `(warmup, duration]`, which includes time zero when
+`--warmup 0` is used. `W` uses requests that arrived and completed within the
+window. Station `Wq` uses requests that arrived and started service within the
+window. End-to-end `Wq` sums the waits of each request that arrived and reached
+S6 completion within the window before averaging them. `X` counts completions
+per observed time unit. `P_block` divides rejections that occur within the window
+by the number of arrivals within it. S1 has no defined utilization
 percentage, so its `U` is `n/a`. Network `U` is the average utilization of
 finite workers S2-S6; network `B_mean` includes all six stations.
 Requests still in the system at the horizon are counted as unfinished, rather
 than assigned a zero response time. The `--replications` option changes the
 seed for each run and reports mean metrics plus 95% confidence interval
 half-widths for network `W`, `X`, and `P_block`.
+
+### Factorial experiment
+
+```bash
+uv run python -m scenarios.course_registration_study --jobs 4
+```
+
+The study varies S3 servers `c={1,2}`, S3 capacity `K={5,10,20}`, and the main
+routing probability `p={0.5,0.7,0.8,0.9}`. The default design runs 30 measured
+replications for each of the 24 configurations, with a duration of 1,000
+simulation-time units. `--jobs` runs configurations in separate processes.
+
+Three pilot replications per configuration use seeds separate from the
+measured runs. Each pilot supplies response-time observations for all candidate
+cutoffs. The default cutoffs are `0`, `25`, `50`, `100`, and `200` at duration
+1,000, scaled proportionally by `--duration`. The study selects the earliest
+cutoff for which its mean `W` and all later usable estimates stay within 2%
+of the last usable estimate. If that check fails, it uses the last usable
+cutoff and records `stability_met: false` in the result. Set
+`--pilot-replications`, `--warmup-candidates`, or `--warmup-tolerance` to adjust
+the pilot design.
+
+`results/course_registration_study.json` records the pilot candidates, seeds,
+per-replication metrics, and summaries with approximate 95% confidence
+intervals for the three network metrics. Each summary evaluates the sample
+means against `W <= 1.35`, `X >= 7.6`, and `P_loss <= 0.01`. `P_loss` is the
+network metric `P_block` in individual runs. The study updates the JSON after
+each configuration and sets `complete` to `true` after the last one.
+
+### Request checks and theoretical verification
+
+The client holds a future for each request. Completion and rejection resolve
+it once. At the end of each run, the network and each station check that the
+population at warm-up plus observed arrivals equals observed completions,
+rejections, and the final population. A traced run also checks the route and
+event order of each request.
+
+```bash
+uv run python -m scenarios.course_registration_network --duration 20 --warmup 5 --event-log results/course_registration_event_log.json
+uv run python -m scenarios.course_registration_verification --jobs 10
+uv run python -m scenarios.course_registration_verification --follow-up-duration 4000 --seed 2027 --jobs 10
+uv run --no-project --with matplotlib python -m scenarios.course_registration_charts
+```
+
+The verification command uses the baseline results from the factorial study
+for Phase 1 Table 3. It runs the standalone reference queues for Table 8 and
+the Jackson network for Table 9. The follow-up command repeats the standalone
+cases that fell outside their initial intervals. To run the Jackson model
+directly, use `uv run python -m scenarios.course_registration_network --jackson`.
+See [Evaluation](EVALUATION.md) for the comparisons and the study findings.
 
 Run the simulation checks with:
 

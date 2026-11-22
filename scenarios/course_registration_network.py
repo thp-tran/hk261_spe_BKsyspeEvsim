@@ -10,28 +10,31 @@ import argparse
 from dataclasses import dataclass, replace
 import json
 import math
+from pathlib import Path
 import random
 from statistics import mean, stdev
-from typing import Any
+from typing import Any, TypedDict
 
-from bkitevsim.core import BkSysCoEventLoop, Event
+from bkitevsim.core import BkSysCoEventLoop, BkSysFuture, Event
 from models.queueing import (
     PoissonSource,
     QueueingLP as NetworkLP,
     QueueStation as FCFSQueueStation,
     Request as Request,
     SERVICE_COMPLETION_PRIORITY as SERVICE_COMPLETION_PRIORITY,
+    in_observation_window,
 )
 
 
 SOURCE, NETWORK, GATEWAY, ROUTER, MAIN, FALLBACK, DATABASE, AUDIT, SINK = range(9)
 STATIONS = (NETWORK, GATEWAY, MAIN, FALLBACK, DATABASE, AUDIT)
+FALLBACK_CAPACITY = 10
 NAMES = {
     NETWORK: "S1 Network (M/M/inf)",
     GATEWAY: "S2 Gateway (M/M/n/n)",
     MAIN: "S3 Main pool (M/M/c/K)",
     FALLBACK: "S4 Fallback (M/M/1/K)",
-    DATABASE: "S5 Database (M/M/c)",
+    DATABASE: "S5 Database (M/M/1)",
     AUDIT: "S6 Audit logger (M/M/1)",
 }
 
@@ -47,6 +50,7 @@ class NetworkConfig:
     duration: float = 1000.0
     warmup: float = 100.0
     seed: int = 42
+    unlimited_buffers: bool = False
 
     def __post_init__(self) -> None:
         if self.arrival_rate <= 0 or self.service_rate <= 0:
@@ -59,9 +63,22 @@ class NetworkConfig:
             raise ValueError("Require 0 <= warmup < duration")
 
 
+class TraceEntry(TypedDict):
+    timestamp: float
+    request_id: int
+    event: str
+    lp_id: int
+
+
 class RequestSource(PoissonSource):
-    def __init__(self, config: NetworkConfig):
+    def __init__(self, config: NetworkConfig, client: ResultSink):
         super().__init__(SOURCE, NETWORK, config)
+        self.client = client
+
+    def _send_arrival(self, now: float) -> Request:
+        request = super()._send_arrival(now)
+        self.client.register_request(request)
+        return request
 
 
 class QueueStation(FCFSQueueStation):
@@ -73,8 +90,23 @@ class QueueStation(FCFSQueueStation):
         service_rate: float,
         next_lp: int,
         config: NetworkConfig,
+        *,
+        event_log: list[TraceEntry] | None = None,
     ):
         super().__init__(lp_id, servers, capacity, service_rate, next_lp, config, result_lp=SINK)
+        self.event_log = event_log
+
+    def handle_event(self, event: Event) -> None:
+        if self.event_log is not None:
+            self.event_log.append(TraceEntry(timestamp=event.timestamp, request_id=event.payload.request_id,
+                                             event=event.event_type, lp_id=self.lp_id))
+        super().handle_event(event)
+
+    def _start(self, request: Request, now: float) -> None:
+        if self.event_log is not None:
+            self.event_log.append(TraceEntry(timestamp=now, request_id=request.request_id,
+                                             event="SERVICE_START", lp_id=self.lp_id))
+        super()._start(request, now)
 
 
 class Router(NetworkLP):
@@ -89,51 +121,148 @@ class Router(NetworkLP):
 
 
 class ResultSink(NetworkLP):
-    def __init__(self, config: NetworkConfig):
+    def __init__(
+        self, config: NetworkConfig, *, collect_response_trace: bool = False, event_log: list[TraceEntry] | None = None,
+    ):
         super().__init__(SINK)
         self.config = config
         self.completed = 0
         self.blocked = 0
         self.response_samples: list[float] = []
+        self.response_trace: list[tuple[float, float]] | None = [] if collect_response_trace else None
         self.wait_samples: list[float] = []
         self.blocked_by_station: dict[int, int] = {}
+        self.event_log = event_log
+        self._pending: dict[int, BkSysFuture] = {}
+        self._last_registered_id = -1
+        self.warmup_population = 0
+        self.unfinished = 0
+
+    def register_request(self, request: Request) -> BkSysFuture:
+        request_id = request.request_id
+        if request_id <= self._last_registered_id:
+            raise RuntimeError(f"Duplicate or out-of-order request ID {request_id}")
+        future = self._create_future()
+        self._pending[request_id] = future
+        self._last_registered_id = request_id
+        if not in_observation_window(request.created_at, self.config):
+            self.warmup_population += 1
+        if self.event_log is not None:
+            self.event_log.append(TraceEntry(timestamp=request.created_at, request_id=request_id, event="ENTRY", lp_id=SOURCE))
+        return future
+
+    async def coroutine_run(self) -> None:
+        try:
+            await self.wait_until(math.inf)
+        finally:
+            # The scheduler cancels this task after processing all events at the horizon.
+            self.unfinished = len(self._pending)
+            for future in self._pending.values():
+                future.cancel()
+            self._pending.clear()
 
     def handle_event(self, event: Event) -> None:
         if event.event_type == "REJECT":
             request, station = event.payload
-            if request.created_at >= self.config.warmup:
-                self.blocked += 1
-                self.blocked_by_station[station] = self.blocked_by_station.get(station, 0) + 1
         elif event.event_type == "RESPONSE":
-            request = event.payload
-            if event.timestamp >= self.config.warmup:
-                self.completed += 1
-                if request.created_at >= self.config.warmup:
-                    self.response_samples.append(event.timestamp - request.created_at)
-                    self.wait_samples.append(request.total_wait)
+            request, station = event.payload, AUDIT
         else:
             raise ValueError(f"Unexpected result event: {event.event_type}")
 
+        future = self._pending.pop(request.request_id, None)
+        if future is None or future.done():
+            raise RuntimeError(f"Unexpected or duplicate outcome for request {request.request_id}")
+        future.set_result(event)
+        if self.event_log is not None:
+            self.event_log.append(TraceEntry(timestamp=event.timestamp, request_id=request.request_id,
+                                             event=event.event_type, lp_id=station))
+        if not in_observation_window(event.timestamp, self.config):
+            self.warmup_population -= 1
+        elif event.event_type == "REJECT":
+            self.blocked += 1
+            self.blocked_by_station[station] = self.blocked_by_station.get(station, 0) + 1
+        else:
+            self.completed += 1
+            if in_observation_window(request.created_at, self.config):
+                response_time = event.timestamp - request.created_at
+                self.response_samples.append(response_time)
+                if self.response_trace is not None:
+                    self.response_trace.append((request.created_at, response_time))
+                self.wait_samples.append(request.total_wait)
 
-def run_once(config: NetworkConfig, *, workers: int = 1) -> dict[str, Any]:
+
+def verify_event_log(event_log: list[TraceEntry]) -> dict[str, int]:
+    """Check timestamp order and the legal sequence of events for every request."""
+    next_stations = {NETWORK: (GATEWAY,), GATEWAY: (MAIN, FALLBACK), MAIN: (DATABASE,),
+                     FALLBACK: (DATABASE,), DATABASE: (AUDIT,)}
+    latest: dict[int, tuple[str, int]] = {}
+    previous_time = 0.0
+    completed = rejected = 0
+    for entry in event_log:
+        now, request_id, kind, lp_id = entry["timestamp"], entry["request_id"], entry["event"], entry["lp_id"]
+        if now < previous_time:
+            raise RuntimeError(f"Event log timestamp moved backwards at request {request_id}")
+        previous_time = now
+        previous = latest.get(request_id)
+        if kind == "ENTRY":
+            valid = previous is None and lp_id == SOURCE
+        elif kind == "ARRIVAL":
+            if previous == ("ENTRY", SOURCE):
+                valid = lp_id == NETWORK
+            else:
+                valid = (previous is not None and previous[0] == "SERVICE_DONE"
+                         and lp_id in next_stations.get(previous[1], ()))
+        elif kind == "SERVICE_START":
+            valid = previous == ("ARRIVAL", lp_id)
+        elif kind == "SERVICE_DONE":
+            valid = previous == ("SERVICE_START", lp_id)
+        elif kind == "REJECT":
+            valid = lp_id in (GATEWAY, MAIN, FALLBACK) and previous == ("ARRIVAL", lp_id)
+            rejected += 1
+        elif kind == "RESPONSE":
+            valid = lp_id == AUDIT and previous == ("SERVICE_DONE", AUDIT)
+            completed += 1
+        else:
+            valid = False
+        if not valid:
+            raise RuntimeError(f"Invalid event sequence for request {request_id}: {previous} -> {(kind, lp_id)}")
+        latest[request_id] = (kind, lp_id)
+    return {"requests": len(latest), "completed": completed, "rejected": rejected,
+            "unfinished": len(latest) - completed - rejected}
+
+
+def run_once(
+    config: NetworkConfig, *, workers: int = 1, collect_response_trace: bool = False, collect_event_log: bool = False,
+) -> dict[str, Any]:
     """Run one replication and return stage and end-to-end metrics."""
     loop = BkSysCoEventLoop(end_time=config.duration, bucket_width=0.1, workers=workers)
-    source = RequestSource(config)
-    sink = ResultSink(config)
+    event_log = [] if collect_event_log else None
+    sink = ResultSink(config, collect_response_trace=collect_response_trace, event_log=event_log)
+    source = RequestSource(config, sink)
+    gateway_capacity = None if config.unlimited_buffers else config.gateway_servers
+    main_capacity = None if config.unlimited_buffers else config.capacity
+    fallback_capacity = None if config.unlimited_buffers else FALLBACK_CAPACITY
     stations = {
-        NETWORK: QueueStation(NETWORK, None, None, config.service_rate, GATEWAY, config),
-        GATEWAY: QueueStation(GATEWAY, config.gateway_servers, config.gateway_servers, config.service_rate, ROUTER, config),
-        MAIN: QueueStation(MAIN, config.c, config.capacity, config.service_rate, DATABASE, config),
-        FALLBACK: QueueStation(FALLBACK, 1, config.capacity, config.service_rate, DATABASE, config),
-        DATABASE: QueueStation(DATABASE, config.c, None, config.service_rate, AUDIT, config),
-        AUDIT: QueueStation(AUDIT, 1, None, config.service_rate, SINK, config),
+        NETWORK: QueueStation(NETWORK, None, None, config.service_rate, GATEWAY, config, event_log=event_log),
+        GATEWAY: QueueStation(GATEWAY, config.gateway_servers, gateway_capacity, config.service_rate, ROUTER, config, event_log=event_log),
+        MAIN: QueueStation(MAIN, config.c, main_capacity, config.service_rate, DATABASE, config, event_log=event_log),
+        FALLBACK: QueueStation(FALLBACK, 1, fallback_capacity, config.service_rate, DATABASE, config, event_log=event_log),
+        DATABASE: QueueStation(DATABASE, 1, None, config.service_rate, AUDIT, config, event_log=event_log),
+        AUDIT: QueueStation(AUDIT, 1, None, config.service_rate, SINK, config, event_log=event_log),
     }
     for lp in (source, *stations.values(), Router(config), sink):
         loop.register_lp(lp)
     event_stats = loop.run()
-    stage_results = {NAMES[k]: station.metrics() for k, station in stations.items()}
+    names = {**NAMES, GATEWAY: "S2 Gateway (M/M/n)", MAIN: "S3 Main pool (M/M/c)",
+             FALLBACK: "S4 Fallback (M/M/1)"} if config.unlimited_buffers else NAMES
+    stage_results = {names[k]: station.metrics() for k, station in stations.items()}
+    warmup_population = sum(row["warmup_population"] for row in stage_results.values())
+    unfinished = sum(row["unfinished"] for row in stage_results.values())
+    if (warmup_population != sink.warmup_population or unfinished != sink.unfinished
+            or source.observed_arrivals + warmup_population != sink.completed + sink.blocked + unfinished):
+        raise RuntimeError("Network request conservation failed across the observation window")
     observed = config.duration - config.warmup
-    finite_servers = config.gateway_servers + config.c + 1 + config.c + 1
+    finite_servers = sum(station.servers for station in stations.values() if station.servers is not None)
     finite_busy = sum(stations[k].area_b for k in STATIONS if k != NETWORK)
     total_l = sum(value["L"] for value in stage_results.values())
     total_lq = sum(value["Lq"] for value in stage_results.values())
@@ -150,15 +279,24 @@ def run_once(config: NetworkConfig, *, workers: int = 1) -> dict[str, Any]:
         "arrivals": source.observed_arrivals,
         "completed": sink.completed,
         "blocked": sink.blocked,
-        "unfinished": sum(len(s.active) + len(s.waiting) for s in stations.values()),
+        "warmup_population": warmup_population,
+        "unfinished": unfinished,
     }
-    return {
+    result = {
         "config": vars(config),
         "network": network,
         "stages": stage_results,
         "blocked_by_station": {NAMES[k]: v for k, v in sink.blocked_by_station.items()},
         "events_processed": event_stats["events_processed"],
     }
+    if sink.response_trace is not None:
+        result["response_trace"] = sink.response_trace
+    if event_log is not None:
+        verification = verify_event_log(event_log)
+        if verification["requests"] != source.next_id or verification["unfinished"] != unfinished:
+            raise RuntimeError("Event log does not match the network request counts")
+        result.update(event_log=event_log, trace_verification=verification)
+    return result
 
 
 def run_replications(config: NetworkConfig, count: int, *, workers: int = 1) -> dict[str, Any]:
@@ -166,6 +304,11 @@ def run_replications(config: NetworkConfig, count: int, *, workers: int = 1) -> 
     if count < 1:
         raise ValueError("replications must be positive")
     runs = [run_once(replace(config, seed=config.seed + i), workers=workers) for i in range(count)]
+    return summarize_replications(config, runs)
+
+
+def summarize_replications(config: NetworkConfig, runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate recorded runs with mean metrics and normal-approximation intervals."""
     keys = ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")
 
     def aggregate(rows: list[dict[str, Any]]) -> dict[str, float | None]:
@@ -180,7 +323,7 @@ def run_replications(config: NetworkConfig, count: int, *, workers: int = 1) -> 
     for key in ("W", "X", "P_block"):
         values = [run["network"][key] for run in runs if run["network"][key] is not None]
         intervals[key] = 1.96 * stdev(values) / math.sqrt(len(values)) if len(values) > 1 else None
-    return {"config": vars(config), "replications": count, "network": network, "stages": stages, "network_95pct_halfwidth": intervals}
+    return {"config": vars(config), "replications": len(runs), "network": network, "stages": stages, "network_95pct_halfwidth": intervals}
 
 
 def _format_metric(value: float | None) -> str:
@@ -191,8 +334,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lambda-rate", type=float, default=8.0)
     parser.add_argument("--mu", type=float, default=10.0)
-    parser.add_argument("--c", type=int, default=1)
-    parser.add_argument("--K", type=int, default=10)
+    parser.add_argument("--c", type=int, default=1, help="Number of servers at S3")
+    parser.add_argument("--K", type=int, default=10, help="Total capacity at S3")
     parser.add_argument("--n", type=int, default=4, help="Gateway servers (assumption)")
     parser.add_argument("--p", type=float, default=0.8, help="Probability of main-pool route (assumption)")
     parser.add_argument("--duration", type=float, default=1000.0)
@@ -200,19 +343,31 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--replications", type=int, default=1)
     parser.add_argument("--workers", type=int, default=1, help="Workers for causally independent event handlers")
+    parser.add_argument("--jackson", action="store_true", help="Use unlimited buffers at S2, S3, and S4")
+    parser.add_argument("--event-log", type=Path, help="Write the verified request event log for one run")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    config = NetworkConfig(args.lambda_rate, args.mu, args.c, args.K, args.n, args.p, args.duration, args.warmup, args.seed)
+    if args.event_log is not None and args.replications != 1:
+        parser.error("--event-log requires one replication")
+    config = NetworkConfig(args.lambda_rate, args.mu, args.c, args.K, args.n, args.p, args.duration, args.warmup, args.seed,
+                           unlimited_buffers=args.jackson)
     if args.replications == 1:
-        result = run_once(config, workers=args.workers)
+        result = run_once(config, workers=args.workers, collect_event_log=args.event_log is not None)
     else:
         result = run_replications(config, args.replications, workers=args.workers)
+    if args.event_log is not None:
+        args.event_log.parent.mkdir(parents=True, exist_ok=True)
+        processes = {SOURCE: "Source", **{lp_id: name.split(" (")[0] for lp_id, name in NAMES.items()}, SINK: "Client"}
+        payload = {"config": vars(config), "logical_processes": processes, "network": result["network"],
+                   "verification": result["trace_verification"], "events": result.pop("event_log")}
+        args.event_log.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(result, indent=2))
         return
     print(f"Configuration: c={config.c}, K={config.capacity}, lambda={config.arrival_rate}, mu={config.service_rate}; "
           f"assumptions n={config.gateway_servers}, p={config.main_probability}")
-    print(f"Observation: [{config.warmup}, {config.duration}], replications={args.replications}")
+    left_bound = "[" if config.warmup == 0 else "("
+    print(f"Observation: {left_bound}{config.warmup}, {config.duration}], replications={args.replications}")
     print(f"{'Scope':31} {'L':>8} {'Lq':>8} {'W':>8} {'Wq':>8} {'X':>8} {'P_block':>9} {'U':>8} {'B_mean':>8}")
     for name, row in (("Network", result["network"]), *result["stages"].items()):
         print(f"{name:31} " + " ".join(f"{_format_metric(row[key]):>8}" for key in ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")))
