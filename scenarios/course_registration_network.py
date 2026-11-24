@@ -253,13 +253,37 @@ def run_once(
     for lp in (source, *stations.values(), Router(config), sink):
         loop.register_lp(lp)
     event_stats = loop.run()
-    names = {**NAMES, GATEWAY: "S2 Gateway (M/M/n)", MAIN: "S3 Main pool (M/M/c)",
-             FALLBACK: "S4 Fallback (M/M/1)"} if config.unlimited_buffers else NAMES
+    return _build_run_result(
+        config, stations, source, sink, events_processed=event_stats["events_processed"], event_log=event_log,
+    )
+
+
+def _build_run_result(
+    config: NetworkConfig,
+    stations: dict[int, QueueStation],
+    source: RequestSource,
+    sink: ResultSink,
+    *,
+    events_processed: int,
+    event_log: list[TraceEntry] | None,
+) -> dict[str, Any]:
+    """Collect replication metrics and verify request counts and any event log."""
+    names = NAMES
+    if config.unlimited_buffers:
+        names = {
+            **NAMES,
+            GATEWAY: "S2 Gateway (M/M/n)",
+            MAIN: "S3 Main pool (M/M/c)",
+            FALLBACK: "S4 Fallback (M/M/1)",
+        }
     stage_results = {names[k]: station.metrics() for k, station in stations.items()}
     warmup_population = sum(row["warmup_population"] for row in stage_results.values())
     unfinished = sum(row["unfinished"] for row in stage_results.values())
-    if (warmup_population != sink.warmup_population or unfinished != sink.unfinished
-            or source.observed_arrivals + warmup_population != sink.completed + sink.blocked + unfinished):
+    if (
+        warmup_population != sink.warmup_population
+        or unfinished != sink.unfinished
+        or source.observed_arrivals + warmup_population != sink.completed + sink.blocked + unfinished
+    ):
         raise RuntimeError("Network request conservation failed across the observation window")
     observed = config.duration - config.warmup
     finite_servers = sum(station.servers for station in stations.values() if station.servers is not None)
@@ -287,7 +311,7 @@ def run_once(
         "network": network,
         "stages": stage_results,
         "blocked_by_station": {NAMES[k]: v for k, v in sink.blocked_by_station.items()},
-        "events_processed": event_stats["events_processed"],
+        "events_processed": events_processed,
     }
     if sink.response_trace is not None:
         result["response_trace"] = sink.response_trace
