@@ -73,9 +73,9 @@ class QueueStationTests(unittest.TestCase):
         self.assertEqual(len(station.active), 20)
         self.assertEqual(len(station.waiting), 0)
         metrics = station.metrics()
-        self.assertIsNone(metrics["W"])
-        self.assertEqual(metrics["Wq"], 0)
-        self.assertEqual(metrics["Lq"], 0)
+        self.assertIsNone(metrics["E[r]"])
+        self.assertEqual(metrics["E[w]"], 0)
+        self.assertEqual(metrics["E[n_q]"], 0)
 
     def test_waiting_time_includes_service_started_at_horizon(self):
         config = NetworkConfig(duration=2, warmup=1)
@@ -95,8 +95,8 @@ class QueueStationTests(unittest.TestCase):
         self.assertEqual(metrics["completed"], 2)
         self.assertEqual(set(station.active), {2})
         self.assertEqual([request.request_id for request in station.waiting], [3])
-        self.assertIsNone(metrics["W"])
-        self.assertEqual(metrics["Wq"], 0.5)
+        self.assertIsNone(metrics["E[r]"])
+        self.assertEqual(metrics["E[w]"], 0.5)
         self.assertEqual(futures[0].result().event_type, "RESPONSE")
         self.assertEqual(futures[1].result().event_type, "RESPONSE")
         self.assertTrue(futures[2].cancelled())
@@ -120,7 +120,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(baseline["stages"], varied["stages"])
         self.assertEqual(baseline["blocked_by_station"], varied["blocked_by_station"])
         self.assertIn("S5 Database (M/M/1)", varied["stages"])
-        finite_busy = varied["network"]["B_mean"] - varied["stages"]["S1 Network (M/M/inf)"]["B_mean"]
+        finite_busy = varied["network"]["E[n_s]"] - varied["stages"]["S1 Network (M/M/inf)"]["E[n_s]"]
         self.assertAlmostEqual(varied["network"]["U"], finite_busy / 9)
 
     def test_network_loss_uses_rejection_time_inside_observation_window(self):
@@ -169,11 +169,18 @@ class NetworkTests(unittest.TestCase):
 
     def test_metrics_remain_physical_on_long_run(self):
         result = run_once(NetworkConfig(duration=250, warmup=25, seed=11))
-        self.assertEqual(result["network"]["blocked"], sum(row["blocked"] for row in result["stages"].values()))
-        for row in (result["network"], *result["stages"].values()):
+        network = result["network"]
+        stages = result["stages"].values()
+        self.assertEqual(network["blocked"], sum(row["blocked"] for row in stages))
+        self.assertEqual(network["P_loss"], network["blocked"] / network["arrivals"])
+        self.assertNotIn("P_block", network)
+        for row in stages:
+            self.assertEqual(row["P_block"], row["blocked"] / row["arrivals"])
+            self.assertNotIn("P_loss", row)
+        for row in (network, *stages):
             self.assertEqual(row["arrivals"] + row["warmup_population"],
                              row["completed"] + row["blocked"] + row["unfinished"])
-            for key in ("L", "Lq", "W", "Wq", "X", "P_block", "B_mean"):
+            for key in ("E[n]", "E[n_q]", "E[r]", "E[w]", "X", "E[n_s]"):
                 if row[key] is not None:
                     self.assertGreaterEqual(row[key], 0, key)
             if row["U"] is not None:
@@ -197,9 +204,9 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(database["arrivals"], main["completed"] + fallback["completed"])
         self.assertEqual(audit["arrivals"], database["completed"])
         self.assertEqual(result["network"]["completed"], audit["completed"])
-        self.assertEqual(network["Lq"], 0)
-        self.assertEqual(gateway["Lq"], 0)
-        self.assertAlmostEqual(result["network"]["L"], result["network"]["Lq"] + result["network"]["B_mean"])
+        self.assertEqual(network["E[n_q]"], 0)
+        self.assertEqual(gateway["E[n_q]"], 0)
+        self.assertAlmostEqual(result["network"]["E[n]"], result["network"]["E[n_q]"] + result["network"]["E[n_s]"])
 
     def test_event_log_detects_wrong_route(self):
         result = run_once(NetworkConfig(duration=20, warmup=5), collect_event_log=True)
@@ -223,13 +230,14 @@ class NetworkTests(unittest.TestCase):
 
         completed_stations = [entry["lp_id"] for entry in result["event_log"] if entry["event"] == "SERVICE_DONE"]
         self.assertEqual(completed_stations, [NETWORK, GATEWAY, MAIN, DATABASE, AUDIT])
-        self.assertEqual(result["network"]["W"], 5 * 0.125)
+        self.assertEqual(result["network"]["E[r]"], 5 * 0.125)
         self.assertEqual(result["trace_verification"], {"requests": 1, "completed": 1, "rejected": 0, "unfinished": 0})
 
     def test_jackson_network_uses_unlimited_buffers(self):
         result = run_once(NetworkConfig(duration=50, warmup=10, unlimited_buffers=True, gateway_servers=1))
         self.assertEqual(result["network"]["blocked"], 0)
-        self.assertGreater(result["stages"]["S2 Gateway (M/M/n)"]["Lq"], 0)
+        self.assertEqual(result["network"]["P_loss"], 0)
+        self.assertGreater(result["stages"]["S2 Gateway (M/M/n)"]["E[n_q]"], 0)
 
 
 if __name__ == "__main__":

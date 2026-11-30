@@ -12,6 +12,19 @@ from bkitevsim.core import BkSysCoLogicalProcess, Event
 
 
 SERVICE_COMPLETION_PRIORITY = -1
+STATION_METRIC_KEYS = ("E[n]", "E[n_q]", "E[r]", "E[w]", "X", "P_block", "U", "E[n_s]")
+NETWORK_METRIC_KEYS = tuple("P_loss" if key == "P_block" else key for key in STATION_METRIC_KEYS)
+LEGACY_METRIC_KEYS = {"L": "E[n]", "Lq": "E[n_q]", "W": "E[r]", "Wq": "E[w]", "B_mean": "E[n_s]"}
+
+
+def normalize_metrics(metrics: dict[str, Any], *, station: bool = False) -> dict[str, Any]:
+    """Read saved metrics under the current keys, preserving any newer value."""
+    old_loss, loss = ("P_loss", "P_block") if station else ("P_block", "P_loss")
+    normalized = metrics.copy()
+    for old, key in (*LEGACY_METRIC_KEYS.items(), (old_loss, loss)):
+        if old in normalized:
+            normalized.setdefault(key, normalized.pop(old))
+    return normalized
 
 
 class QueueRunConfig(Protocol):
@@ -65,7 +78,8 @@ class PoissonSource(QueueingLP):
         self.observed_arrivals = 0
 
     def _schedule_arrival(self, now: float) -> bool:
-        next_time = now + self.rng.expovariate(self.config.arrival_rate)
+        tau_j = self.rng.expovariate(self.config.arrival_rate)
+        next_time = now + tau_j
         if next_time > self.config.duration:
             return False
         self.emit(next_time, self.lp_id, "GENERATE")
@@ -116,34 +130,32 @@ class QueueStation(QueueingLP):
         self.completed = 0
         self.response_samples: list[float] = []
         self.wait_samples: list[float] = []
-        self.area_q = 0.0
-        self.area_b = 0.0
+        self.area_n_q = 0.0
+        self.area_n_s = 0.0
         self.last_event_time = 0.0
         self.warmup_population: int | None = None
 
     def _integrate(self, now: float) -> None:
+        n_q, n_s = len(self.waiting), len(self.active)
         if self.warmup_population is None and in_observation_window(now, self.config):
-            self.warmup_population = len(self.active) + len(self.waiting)
+            self.warmup_population = n_q + n_s
         start = max(self.last_event_time, self.config.warmup)
         elapsed = max(0.0, min(now, self.config.duration) - start)
-        self.area_q += len(self.waiting) * elapsed
-        self.area_b += len(self.active) * elapsed
+        self.area_n_q += n_q * elapsed
+        self.area_n_s += n_s * elapsed
         self.last_event_time = now
 
     def _start(self, request: Request, now: float) -> None:
-        arrived_at = request.arrivals[self.lp_id]
-        wait = now - arrived_at
-        request.starts[self.lp_id] = now
+        a_ij = request.arrivals[self.lp_id]
+        b_ij = now
+        wait = b_ij - a_ij
+        request.starts[self.lp_id] = b_ij
         request.total_wait += wait
-        if in_observation_window(arrived_at, self.config) and in_observation_window(now, self.config):
+        if in_observation_window(a_ij, self.config) and in_observation_window(b_ij, self.config):
             self.wait_samples.append(wait)
         self.active[request.request_id] = request
-        self.emit(
-            now + self.rng.expovariate(self.service_rate),
-            self.lp_id,
-            "SERVICE_DONE",
-            request,
-        )
+        s_ij = self.rng.expovariate(self.service_rate)
+        self.emit(b_ij + s_ij, self.lp_id, "SERVICE_DONE", request)
 
     def handle_event(self, event: Event) -> None:
         now = event.timestamp
@@ -179,19 +191,19 @@ class QueueStation(QueueingLP):
     def metrics(self) -> dict[str, float | int | None]:
         self._integrate(self.config.duration)
         observed = self.config.duration - self.config.warmup
-        b_mean = self.area_b / observed
+        mean_n_s = self.area_n_s / observed
         unfinished = len(self.active) + len(self.waiting)
         if self.arrivals + self.warmup_population != self.completed + self.blocked + unfinished:
             raise RuntimeError(f"Request conservation failed at station {self.lp_id}")
         return {
-            "L": (self.area_q + self.area_b) / observed,
-            "Lq": self.area_q / observed,
-            "W": mean(self.response_samples) if self.response_samples else None,
-            "Wq": mean(self.wait_samples) if self.wait_samples else None,
+            "E[n]": (self.area_n_q + self.area_n_s) / observed,
+            "E[n_q]": self.area_n_q / observed,
+            "E[r]": mean(self.response_samples) if self.response_samples else None,
+            "E[w]": mean(self.wait_samples) if self.wait_samples else None,
             "X": self.completed / observed,
             "P_block": self.blocked / self.arrivals if self.arrivals else None,
-            "U": b_mean / self.servers if self.servers is not None else None,
-            "B_mean": b_mean,
+            "U": mean_n_s / self.servers if self.servers is not None else None,
+            "E[n_s]": mean_n_s,
             "arrivals": self.arrivals,
             "completed": self.completed,
             "blocked": self.blocked,

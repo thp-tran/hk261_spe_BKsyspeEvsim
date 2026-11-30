@@ -48,10 +48,10 @@ server, `c=2`, `n=2`, and `K=10`. Set `--lambda-rate`, `--mu`, or `--seed` to
 change the workload. The default observation window is `(100, 1000]`. Set
 `--duration` and `--warmup` to change it.
 
-The output includes mean population `L`, mean queue length `Lq`, mean response
-time `W`, mean waiting time `Wq`, throughput `X`, blocking probability
-`P_block`, utilization `U`, and mean busy servers `B_mean`. `W` uses requests
-that arrived and completed during the observation window. `Wq` uses requests
+The output includes mean population `E[n]`, mean queue length `E[n_q]`, mean response
+time `E[r]`, mean waiting time `E[w]`, throughput `X`, blocking probability
+`P_block`, utilization `U`, and mean busy servers `E[n_s]`. `E[r]` uses requests
+that arrived and completed during the observation window. `E[w]` uses requests
 that arrived and started service during the window.
 Utilization is reported as `n/a` for M/M/∞. JSON also includes the seed,
 effective capacity and server count, event count, and request counts.
@@ -67,22 +67,22 @@ Clients -> S1 Network (M/M/inf) -> S2 Gateway (M/M/n/n) -> Router
                                      -> S6 Audit logger (M/M/1) -> Response
 ```
 
-The router sends each admitted request to S3 with probability `p` and to S4
+The router sends each admitted request to S3 with probability $p = p_{23}$ and to S4
 with probability `1-p`. A full S2, S3, or S4 rejects the request.
 
 Run the network extension:
 
 ```bash
 uv run python -m scenarios.course_registration_network
-uv run python -m scenarios.course_registration_network --replications 30 --json
+uv run python -m scenarios.course_registration_network --json
 ```
 
-The baseline uses `c=1`, `K=10`, `lambda=8`, and `mu=10` per server. The
-default gateway has `n=4` servers and the main routing probability is `p=0.8`.
+The baseline uses `c=1`, `K=10`, `alpha=8`, and `mu=10` per server. The
+default gateway has `c2=4` servers and the main routing probability is `p=0.8`.
 `--c` and `--K` configure S3. The fallback has one server and a total capacity
 of 10, and the database has one server and an unlimited waiting queue.
-Set gateway size and routing probability with `--n` and `--p`. Other options
-include `--duration`, `--warmup`, `--seed`, `--lambda-rate`, and `--mu`.
+Set gateway size and routing probability with `--c2` and `--p`. Other options
+include `--duration`, `--warmup`, `--seed`, `--alpha`, and `--mu`.
 All rates use the same simulation-time unit. The finite capacities include
 requests in service and waiting. A seeded Poisson source creates arrivals;
 each service duration is sampled independently from an exponential law.
@@ -92,21 +92,20 @@ estimated by the network simulation rather than single-queue formulas.
 When a service completion and an arrival share a timestamp, the completion
 has priority and frees capacity before the arrival is tested.
 
-The output reports `L`, `Lq`, `W`, `Wq`, `X`, `P_block`, `U`, and `B_mean` for
-each station and the network. `L`, `Lq`, and `B_mean` are time averages over
+The output reports `E[n]`, `E[n_q]`, `E[r]`, `E[w]`, `X`, `U`, and `E[n_s]` for
+each station and the network. The station row identifies the index $i$.
+`E[n]`, `E[n_q]`, and `E[n_s]` are time averages over
 the observation window `(warmup, duration]`, which includes time zero when
-`--warmup 0` is used. `W` uses requests that arrived and completed within the
-window. Station `Wq` uses requests that arrived and started service within the
-window. End-to-end `Wq` sums the waits of each request that arrived and reached
+`--warmup 0` is used. `E[r]` uses requests that arrived and completed within the
+window. Station `E[w]` uses requests that arrived and started service within the
+window. End-to-end `E[w]` sums the waits of each request that arrived and reached
 S6 completion within the window before averaging them. `X` counts completions
-per observed time unit. `P_block` divides rejections that occur within the window
-by the number of arrivals within it. S1 has no defined utilization
+per observed time unit. At each station, `P_block` divides station rejections by
+station arrivals within the observation window. Network `P_loss` divides all
+rejections by external arrivals within that window. S1 has no defined utilization
 percentage, so its `U` is `n/a`. Network `U` is the average utilization of
-finite workers S2-S6; network `B_mean` includes all six stations.
-Requests still in the system at the horizon are counted as unfinished, rather
-than assigned a zero response time. The `--replications` option changes the
-seed for each run and reports mean metrics plus 95% confidence interval
-half-widths for network `W`, `X`, and `P_block`.
+finite workers S2-S6. Network `E[n_s]` includes all six stations.
+Requests still in the system at the end of the run are counted as unfinished.
 
 ### Factorial experiment
 
@@ -123,7 +122,7 @@ Three pilot replications per configuration use seeds separate from the
 measured runs. Each pilot supplies response-time observations for all candidate
 cutoffs. The default cutoffs are `0`, `25`, `50`, `100`, and `200` at duration
 1,000, scaled proportionally by `--duration`. The study selects the earliest
-cutoff for which its mean `W` and all later usable estimates stay within 2%
+cutoff for which its `E[r]` and all later usable estimates stay within 2%
 of the last usable estimate. If that check fails, it uses the last usable
 cutoff and records `stability_met: false` in the result. Set
 `--pilot-replications`, `--warmup-candidates`, or `--warmup-tolerance` to adjust
@@ -132,9 +131,8 @@ the pilot design.
 `results/course_registration_study.json` records the pilot candidates, seeds,
 per-replication metrics, and summaries with approximate 95% confidence
 intervals for the three network metrics. Each summary evaluates the sample
-means against `W <= 1.35`, `X >= 7.6`, and `P_loss <= 0.01`. `P_loss` is the
-network metric `P_block` in individual runs. The study updates the JSON after
-each configuration and sets `complete` to `true` after the last one.
+means against `E[r] <= 1.35`, `X >= 7.6`, and `P_loss <= 0.01`. The study updates
+the JSON after each configuration and sets `complete` to `true` after the last one.
 
 ### Request checks and theoretical verification
 
@@ -145,18 +143,17 @@ rejections, and the final population. A traced run also checks the route and
 event order of each request.
 
 ```bash
-uv run python -m scenarios.course_registration_network --duration 20 --warmup 5 --event-log results/course_registration_event_log.json
-uv run python -m scenarios.course_registration_verification --jobs 10
-uv run python -m scenarios.course_registration_verification --follow-up-duration 4000 --seed 2027 --jobs 10
+uv run python -m scenarios.course_registration_verification --follow-up-duration 4000 --jobs 10
 uv run --no-project --with matplotlib python -m scenarios.course_registration_charts
 ```
 
-The verification command uses the baseline results from the factorial study
-for Phase 1 Table 3. It runs the standalone reference queues for Table 8 and
-the Jackson network for Table 9. The follow-up command repeats the standalone
-cases that fell outside their initial intervals. To run the Jackson model
+The verification command prints the comparisons in the terminal. It uses the
+baseline results from the factorial study for Phase 1 Table 3 and runs the
+standalone reference queues for Table 8 and the Jackson network for Table 9.
+With `--follow-up-duration`, it repeats the standalone cases that fell outside
+their initial intervals in the same command. To run the Jackson model
 directly, use `uv run python -m scenarios.course_registration_network --jackson`.
-See [Evaluation](EVALUATION.md) for the comparisons and the study findings.
+The report presents the comparisons and study findings. [Phase 2 report](Phase2.md)
 
 Run the simulation checks with:
 

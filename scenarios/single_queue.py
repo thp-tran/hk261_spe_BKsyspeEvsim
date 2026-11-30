@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 from bkitevsim.core import BkSysCoEventLoop
-from models.queueing import PoissonSource, QueueRunConfig, QueueStation, in_observation_window
+from models.queueing import STATION_METRIC_KEYS, PoissonSource, QueueRunConfig, QueueStation, in_observation_window
 
 
 CLIENT, STATION = range(2)
@@ -21,7 +21,6 @@ MODEL_NAMES = {
     "mmc": "M/M/c",
     "mmck": "M/M/c/K",
 }
-METRIC_KEYS = ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")
 
 
 @dataclass(frozen=True)
@@ -137,9 +136,9 @@ def main() -> None:
 
     left_bound = "[" if args.warmup == 0 else "("
     print(f"Observation window {left_bound}{args.warmup}, {args.duration}] with lambda={args.lambda_rate}, mu={args.mu}")
-    print(f"{'Model':12}" + "".join(f"{key:>10}" for key in METRIC_KEYS))
+    print(f"{'Model':12}" + "".join(f"{key:>10}" for key in STATION_METRIC_KEYS))
     for result in results.values():
-        metrics = (result["metrics"][key] for key in METRIC_KEYS)
+        metrics = (result["metrics"][key] for key in STATION_METRIC_KEYS)
         fields = ["n/a" if value is None else f"{value:.4f}" for value in metrics]
         print(f"{result['model']:12}" + "".join(f"{value:>10}" for value in fields))
 

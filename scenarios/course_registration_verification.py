@@ -14,8 +14,8 @@ from statistics import mean, stdev
 from typing import Any
 
 from models.queue_theory import queue_theory
+from models.queueing import normalize_metrics
 from scenarios.course_registration_network import FALLBACK_CAPACITY, NetworkConfig, run_once
-from scenarios.course_registration_study import write_results
 from scenarios.single_queue import QueueConfig, run_queue
 
 
@@ -31,19 +31,22 @@ REFERENCES = {
 
 def network_theory(config: NetworkConfig) -> tuple[list[dict], dict]:
     """Pass theoretical admitted rates through the network in routing order."""
-    gamma, mu, n = config.arrival_rate, config.service_rate, config.gateway_servers
+    alpha, mu, c2 = config.arrival_rate, config.service_rate, config.gateway_servers
+    p23 = config.main_probability
     unlimited = config.unlimited_buffers
-    s1 = queue_theory(gamma, mu, None, None)
-    s2 = queue_theory(s1["X"], mu, n, None if unlimited else n)
-    s3 = queue_theory(config.main_probability * s2["X"], mu, config.c, None if unlimited else config.capacity)
-    s4 = queue_theory((1 - config.main_probability) * s2["X"], mu, 1, None if unlimited else FALLBACK_CAPACITY)
+    s1 = queue_theory(alpha, mu, None, None)
+    s2 = queue_theory(s1["X"], mu, c2, None if unlimited else c2)
+    s3 = queue_theory(p23 * s2["X"], mu, config.c, None if unlimited else config.capacity)
+    s4 = queue_theory((1 - p23) * s2["X"], mu, 1, None if unlimited else FALLBACK_CAPACITY)
     s5 = queue_theory(s3["X"] + s4["X"], mu, 1, None)
     s6 = queue_theory(s5["X"], mu, 1, None)
     stations = [s1, s2, s3, s4, s5, s6]
-    worker_delay = (s3["X"] * s3["W"] + s4["X"] * s4["W"]) / s5["X"]
-    network = {"L": sum(row["L"] for row in stations),
-               "W": s1["W"] + s2["W"] + worker_delay + s5["W"] + s6["W"],
-               "X": s6["X"], "P_block": 1 - s6["X"] / gamma}
+    network = {key: sum(row[key] for row in stations) for key in ("E[n]", "E[n_q]", "E[n_s]")}
+    network["E[r_all]"] = network["E[n]"] / alpha
+    for key in ("E[r]", "E[w]"):
+        worker_mean = sum(row["X"] * row[key] for row in (s3, s4) if row["X"] > 0) / s5["X"]
+        network[key] = s1[key] + s2[key] + worker_mean + s5[key] + s6[key]
+    network.update(X=s6["X"], P_loss=1 - s6["X"] / alpha)
     return stations, network
 
 
@@ -74,17 +77,18 @@ def compare_network(config: NetworkConfig, runs: list[dict]) -> list[dict]:
     rows = []
     for index, (station, theory) in enumerate(zip(sorted(runs[0]["stages"]), references)):
         exact = config.unlimited_buffers or index < 2
-        keys = ("arrival_rate", "L", "W", "U") if config.unlimited_buffers else (
-            "arrival_rate", "L", "W", "X", "P_block", "U",
+        keys = ("lambda_i", "E[n]", "E[r]", "U") if config.unlimited_buffers else (
+            "lambda_i", "E[n]", "E[r]", "X", "P_block", "U",
         )
         samples = []
         for run in runs:
-            metrics = run["stages"][station]
+            metrics = normalize_metrics(run["stages"][station], station=True)
             observed = run["config"]["duration"] - run["config"]["warmup"]
-            samples.append({**metrics, "arrival_rate": metrics["arrivals"] / observed})
+            samples.append({**metrics, "lambda_i": metrics["arrivals"] / observed})
         rows.extend(compare(station, theory, samples, keys, "exact" if exact else "decomposition"))
-    keys = ("L", "W", "X", "P_block") if config.unlimited_buffers else ("W", "X", "P_block")
-    rows.extend(compare("Network", total, [r["network"] for r in runs], keys,
+    keys = ("E[n]", "E[r]", "X", "P_loss") if config.unlimited_buffers else ("E[r]", "X", "P_loss")
+    network_samples = [normalize_metrics(run["network"]) for run in runs]
+    rows.extend(compare("Network", total, network_samples, keys,
                         "exact" if config.unlimited_buffers else "decomposition"))
     return rows
 
@@ -134,9 +138,23 @@ def compare_standalone(groups: dict[str, list[dict]]) -> list[dict]:
             continue
         servers, capacity = config.limits
         theory = queue_theory(config.arrival_rate, config.service_rate, servers, capacity)
-        keys = ("L", "W", "X", "P_block") if capacity is not None else ("L", "W", "X")
-        rows.extend(compare(name, theory, [r["metrics"] for r in groups[name]], keys, "exact"))
+        keys = ("E[n]", "E[r]", "X", "P_block") if capacity is not None else ("E[n]", "E[r]", "X")
+        samples = [normalize_metrics(run["metrics"], station=True) for run in groups[name]]
+        rows.extend(compare(name, theory, samples, keys, "exact"))
     return rows
+
+
+def _print_comparison(title: str, rows: list[dict]) -> None:
+    print(f"\n{title}")
+    print(f"{'Case':30} {'Metric':>12} {'Theory':>10} {'Mean':>10} {'95% confidence interval':>25}")
+    for row in rows:
+        estimate = f"{row['mean']:.6g}" if row["mean"] is not None else "n/a"
+        interval = row["ci95"]
+        interval_text = f"[{interval[0]:.6g}, {interval[1]:.6g}]" if interval else "n/a"
+        print(f"{row['case']:30} {row['metric']:>12} {row['theory']:>10.6g} {estimate:>10} {interval_text:>25}")
+    exact = [row for row in rows if row["method"] == "exact"]
+    within_interval = sum(row["in_interval"] is True for row in exact)
+    print(f"{within_interval}/{len(exact)} exact reference values within the 95% intervals")
 
 
 def main() -> None:
@@ -147,51 +165,35 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--study-results", type=Path, default=Path("results/course_registration_study.json"))
-    parser.add_argument("--output", type=Path, default=Path("results/course_registration_verification.json"))
     parser.add_argument("--follow-up-duration", type=float,
-                        help="Extend the saved verification with longer runs for Table 8 cases outside their intervals")
+                        help="Run Table 8 cases outside their intervals again for this duration")
     args = parser.parse_args()
-    duration = args.duration if args.follow_up_duration is None else args.follow_up_duration
-    if not math.isfinite(duration) or not 0 <= args.warmup < duration:
+    if not math.isfinite(args.duration) or not 0 <= args.warmup < args.duration:
         parser.error("Require a finite duration and 0 <= warmup < duration")
     if args.replications < 2 or args.jobs < 1:
         parser.error("Use at least two replications and one job")
-
-    settings = {"duration": duration, "warmup": args.warmup, "replications": args.replications,
-                "seed": args.seed, "ci_method": "normal approximation"}
-    if args.follow_up_duration is not None:
-        if not args.output.is_file():
-            parser.error("Run the initial verification before requesting a follow-up")
-        results = json.loads(args.output.read_text(encoding="utf-8"))
-        original = results["reference_settings"]
-        if duration <= original["duration"] or abs(args.seed) == abs(original["seed"]):
-            parser.error("Use a longer duration and a different seed for the follow-up")
-        missed = {row["case"] for row in results["tables"]["8"] if row["in_interval"] is False}
-        selected = {name: config for name, config in REFERENCES.items() if name in missed}
-        if not selected:
-            print("All Table 8 reference values are already within their intervals")
-            return
-        groups = run_reference_groups(selected, duration, args.warmup, args.replications, args.seed, args.jobs)
-        rows = compare_standalone(groups)
-        results["follow_up"] = {"settings": settings, "rows": rows, "runs": groups}
-        write_results(args.output, results)
-        print(f"Follow-up: {sum(row['in_interval'] is True for row in rows)}/{len(rows)} values in 95% intervals")
-        return
+    follow_up_duration = args.follow_up_duration
+    if follow_up_duration is not None and (not math.isfinite(follow_up_duration) or follow_up_duration <= args.duration):
+        parser.error("The follow-up duration must be finite and greater than the initial duration")
 
     baseline = baseline_runs(args.study_results)
     jackson = NetworkConfig(unlimited_buffers=True)
-    groups = run_reference_groups({**REFERENCES, "Jackson": jackson}, duration, args.warmup,
+    groups = run_reference_groups({**REFERENCES, "Jackson": jackson}, args.duration, args.warmup,
                                   args.replications, args.seed, args.jobs)
-    tables = {"3": compare_network(NetworkConfig(), baseline), "8": compare_standalone(groups),
-              "9": compare_network(jackson, groups["Jackson"])}
-    write_results(args.output, {
-        "reference_settings": {**settings, "baseline_source": str(args.study_results)},
-        "tables": tables, "reference_runs": groups,
-    })
-    for number, rows in tables.items():
-        exact = [row for row in rows if row["method"] == "exact"]
-        print(f"Table {number}: {sum(row['in_interval'] is True for row in exact)}/{len(exact)} exact values in 95% intervals")
-    print(f"Results saved to {args.output}")
+    standalone_rows = compare_standalone(groups)
+    _print_comparison("Table 3 (baseline network)", compare_network(NetworkConfig(), baseline))
+    _print_comparison("Table 8 (standalone queues)", standalone_rows)
+    _print_comparison("Table 9 (Jackson network)", compare_network(jackson, groups["Jackson"]))
+
+    if follow_up_duration is not None:
+        missed = {row["case"] for row in standalone_rows if row["in_interval"] is False}
+        selected = {name: config for name, config in REFERENCES.items() if name in missed}
+        if selected:
+            follow_up = run_reference_groups(selected, follow_up_duration, args.warmup,
+                                             args.replications, args.seed + 1, args.jobs)
+            _print_comparison("Table 8 follow-up", compare_standalone(follow_up))
+        else:
+            print("All Table 8 reference values are already within their intervals")
 
 
 if __name__ == "__main__":

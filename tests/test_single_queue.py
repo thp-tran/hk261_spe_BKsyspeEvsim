@@ -25,7 +25,7 @@ class SingleQueueTests(unittest.TestCase):
                 if capacity is None:
                     self.assertEqual(metrics["blocked"], 0)
                 if model in ("mmnn", "mminf"):
-                    self.assertEqual((metrics["Lq"], metrics["Wq"]), (0, 0))
+                    self.assertEqual((metrics["E[n_q]"], metrics["E[w]"]), (0, 0))
                 if servers is None:
                     self.assertIsNone(metrics["U"])
 
@@ -58,8 +58,8 @@ class SingleQueueTests(unittest.TestCase):
         self.assertEqual(station.wait_samples, [0.0, 0.125, 0.125])
         metrics = station.metrics()
         self.assertEqual(metrics["unfinished"], 0)
-        self.assertAlmostEqual(metrics["L"], 1.4)
-        self.assertAlmostEqual(metrics["Lq"], 0.4)
+        self.assertAlmostEqual(metrics["E[n]"], 1.4)
+        self.assertAlmostEqual(metrics["E[n_q]"], 0.4)
         self.assertEqual(metrics["P_block"], 0.25)
 
     def test_finite_capacity_must_cover_all_servers(self):

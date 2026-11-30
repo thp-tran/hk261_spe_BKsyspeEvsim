@@ -7,22 +7,24 @@ simulation-time units; no wall-clock sleeping models service.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import random
 from statistics import mean, stdev
 from typing import Any, TypedDict
 
 from bkitevsim.core import BkSysCoEventLoop, BkSysFuture, Event
 from models.queueing import (
+    NETWORK_METRIC_KEYS,
+    STATION_METRIC_KEYS,
     PoissonSource,
     QueueingLP as NetworkLP,
     QueueStation as FCFSQueueStation,
     Request as Request,
     SERVICE_COMPLETION_PRIORITY as SERVICE_COMPLETION_PRIORITY,
     in_observation_window,
+    normalize_metrics,
 )
 
 
@@ -56,7 +58,7 @@ class NetworkConfig:
         if self.arrival_rate <= 0 or self.service_rate <= 0:
             raise ValueError("Arrival and service rates must be positive")
         if self.c < 1 or self.gateway_servers < 1 or self.capacity < self.c:
-            raise ValueError("Require c >= 1, n >= 1, and K >= c")
+            raise ValueError("Require c >= 1, c2 >= 1, and K >= c")
         if not 0 <= self.main_probability <= 1:
             raise ValueError("Main routing probability must be in [0, 1]")
         if not 0 <= self.warmup < self.duration:
@@ -183,11 +185,12 @@ class ResultSink(NetworkLP):
             self.blocked_by_station[station] = self.blocked_by_station.get(station, 0) + 1
         else:
             self.completed += 1
-            if in_observation_window(request.created_at, self.config):
-                response_time = event.timestamp - request.created_at
+            e_j, x_j = request.created_at, event.timestamp
+            if in_observation_window(e_j, self.config):
+                response_time = x_j - e_j
                 self.response_samples.append(response_time)
                 if self.response_trace is not None:
-                    self.response_trace.append((request.created_at, response_time))
+                    self.response_trace.append((e_j, response_time))
                 self.wait_samples.append(request.total_wait)
 
 
@@ -287,19 +290,16 @@ def _build_run_result(
         raise RuntimeError("Network request conservation failed across the observation window")
     observed = config.duration - config.warmup
     finite_servers = sum(station.servers for station in stations.values() if station.servers is not None)
-    finite_busy = sum(stations[k].area_b for k in STATIONS if k != NETWORK)
-    total_l = sum(value["L"] for value in stage_results.values())
-    total_lq = sum(value["Lq"] for value in stage_results.values())
-    total_b = sum(value["B_mean"] for value in stage_results.values())
+    finite_busy = sum(stations[k].area_n_s for k in STATIONS if k != NETWORK)
     network = {
-        "L": total_l,
-        "Lq": total_lq,
-        "W": mean(sink.response_samples) if sink.response_samples else None,
-        "Wq": mean(sink.wait_samples) if sink.wait_samples else None,
+        "E[n]": sum(row["E[n]"] for row in stage_results.values()),
+        "E[n_q]": sum(row["E[n_q]"] for row in stage_results.values()),
+        "E[r]": mean(sink.response_samples) if sink.response_samples else None,
+        "E[w]": mean(sink.wait_samples) if sink.wait_samples else None,
         "X": sink.completed / observed,
-        "P_block": sink.blocked / source.observed_arrivals if source.observed_arrivals else None,
+        "P_loss": sink.blocked / source.observed_arrivals if source.observed_arrivals else None,
         "U": finite_busy / (observed * finite_servers),
-        "B_mean": total_b,
+        "E[n_s]": sum(row["E[n_s]"] for row in stage_results.values()),
         "arrivals": source.observed_arrivals,
         "completed": sink.completed,
         "blocked": sink.blocked,
@@ -323,29 +323,23 @@ def _build_run_result(
     return result
 
 
-def run_replications(config: NetworkConfig, count: int, *, workers: int = 1) -> dict[str, Any]:
-    """Report mean metrics and 95% normal-approximation intervals across seeds."""
-    if count < 1:
-        raise ValueError("replications must be positive")
-    runs = [run_once(replace(config, seed=config.seed + i), workers=workers) for i in range(count)]
-    return summarize_replications(config, runs)
-
-
 def summarize_replications(config: NetworkConfig, runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate recorded runs with mean metrics and normal-approximation intervals."""
-    keys = ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")
-
-    def aggregate(rows: list[dict[str, Any]]) -> dict[str, float | None]:
+    def aggregate(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, float | None]:
         return {
             key: mean(values) if (values := [row[key] for row in rows if row[key] is not None]) else None
             for key in keys
         }
 
-    network = aggregate([run["network"] for run in runs])
-    stages = {name: aggregate([run["stages"][name] for run in runs]) for name in runs[0]["stages"]}
+    network_rows = [normalize_metrics(run["network"]) for run in runs]
+    network = aggregate(network_rows, NETWORK_METRIC_KEYS)
+    stages = {
+        name: aggregate([normalize_metrics(run["stages"][name], station=True) for run in runs], STATION_METRIC_KEYS)
+        for name in runs[0]["stages"]
+    }
     intervals = {}
-    for key in ("W", "X", "P_block"):
-        values = [run["network"][key] for run in runs if run["network"][key] is not None]
+    for key in ("E[r]", "X", "P_loss"):
+        values = [row[key] for row in network_rows if row[key] is not None]
         intervals[key] = 1.96 * stdev(values) / math.sqrt(len(values)) if len(values) > 1 else None
     return {"config": vars(config), "replications": len(runs), "network": network, "stages": stages, "network_95pct_halfwidth": intervals}
 
@@ -356,50 +350,38 @@ def _format_metric(value: float | None) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lambda-rate", type=float, default=8.0)
+    parser.add_argument("--alpha", "--lambda-rate", type=float, default=8.0, help="External arrival rate")
     parser.add_argument("--mu", type=float, default=10.0)
     parser.add_argument("--c", type=int, default=1, help="Number of servers at S3")
     parser.add_argument("--K", type=int, default=10, help="Total capacity at S3")
-    parser.add_argument("--n", type=int, default=4, help="Gateway servers (assumption)")
+    parser.add_argument("--c2", "--n", type=int, default=4, help="Number of gateway servers")
     parser.add_argument("--p", type=float, default=0.8, help="Probability of main-pool route (assumption)")
     parser.add_argument("--duration", type=float, default=1000.0)
     parser.add_argument("--warmup", type=float, default=100.0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--replications", type=int, default=1)
     parser.add_argument("--workers", type=int, default=1, help="Workers for causally independent event handlers")
     parser.add_argument("--jackson", action="store_true", help="Use unlimited buffers at S2, S3, and S4")
-    parser.add_argument("--event-log", type=Path, help="Write the verified request event log for one run")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if args.event_log is not None and args.replications != 1:
-        parser.error("--event-log requires one replication")
-    config = NetworkConfig(args.lambda_rate, args.mu, args.c, args.K, args.n, args.p, args.duration, args.warmup, args.seed,
+    config = NetworkConfig(args.alpha, args.mu, args.c, args.K, args.c2, args.p, args.duration, args.warmup, args.seed,
                            unlimited_buffers=args.jackson)
-    if args.replications == 1:
-        result = run_once(config, workers=args.workers, collect_event_log=args.event_log is not None)
-    else:
-        result = run_replications(config, args.replications, workers=args.workers)
-    if args.event_log is not None:
-        args.event_log.parent.mkdir(parents=True, exist_ok=True)
-        processes = {SOURCE: "Source", **{lp_id: name.split(" (")[0] for lp_id, name in NAMES.items()}, SINK: "Client"}
-        payload = {"config": vars(config), "logical_processes": processes, "network": result["network"],
-                   "verification": result["trace_verification"], "events": result.pop("event_log")}
-        args.event_log.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    result = run_once(config, workers=args.workers)
     if args.json:
         print(json.dumps(result, indent=2))
         return
-    print(f"Configuration: c={config.c}, K={config.capacity}, lambda={config.arrival_rate}, mu={config.service_rate}; "
-          f"assumptions n={config.gateway_servers}, p={config.main_probability}")
+    print(f"Configuration: c={config.c}, K={config.capacity}, alpha={config.arrival_rate}, mu={config.service_rate}, "
+          f"c2={config.gateway_servers}, p=p_23={config.main_probability}")
     left_bound = "[" if config.warmup == 0 else "("
-    print(f"Observation: {left_bound}{config.warmup}, {config.duration}], replications={args.replications}")
-    print(f"{'Scope':31} {'L':>8} {'Lq':>8} {'W':>8} {'Wq':>8} {'X':>8} {'P_block':>9} {'U':>8} {'B_mean':>8}")
-    for name, row in (("Network", result["network"]), *result["stages"].items()):
-        print(f"{name:31} " + " ".join(f"{_format_metric(row[key]):>8}" for key in ("L", "Lq", "W", "Wq", "X", "P_block", "U", "B_mean")))
-    if args.replications > 1:
-        print("Network 95% CI half-widths: " + ", ".join(
-            f"{key}={_format_metric(value)}" for key, value in result["network_95pct_halfwidth"].items()
-        ))
-    print("U for Network is finite-worker utilization (S2-S6); B_mean includes S1-S6.")
+    print(f"Observation: {left_bound}{config.warmup}, {config.duration}]")
+    for keys, rows in (
+        (NETWORK_METRIC_KEYS, (("Network", result["network"]),)),
+        (STATION_METRIC_KEYS, result["stages"].items()),
+    ):
+        print(f"{'Scope':31} " + " ".join(f"{key:>8}" for key in keys))
+        for name, row in rows:
+            values = " ".join(f"{_format_metric(row[key]):>8}" for key in keys)
+            print(f"{name:31} {values}")
+    print("Network U covers finite workers (S2-S6). Network E[n_s] covers S1-S6.")
 
 
 if __name__ == "__main__":

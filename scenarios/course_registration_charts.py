@@ -6,6 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
+from models.queueing import normalize_metrics
+
 
 def plot_study(study_path: Path, output: Path) -> None:
     import matplotlib
@@ -24,16 +26,20 @@ def plot_study(study_path: Path, output: Path) -> None:
     for item in study["configurations"]:
         summary = item["summary"]
         c = summary["config"]
-        results[c["c"], c["capacity"], c["main_probability"]] = summary
+        results[c["c"], c["capacity"], c["main_probability"]] = {
+            section: normalize_metrics(summary[section])
+            for section in ("network", "network_95pct_halfwidth")
+        }
 
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10, "svg.fonttype": "none",
                          "axes.spines.top": False, "axes.spines.right": False})
     colors = ("#006A71", "#B24D12", "#6B4491")
     markers = ("o", "s", "^")
+    response_limit = targets["E[r]_max"] if "E[r]_max" in targets else targets["W_max"]
     metrics = (
-        ("W", "Response time (time units)", targets["W_max"], 1),
+        ("E[r]", "Mean response time E[r]\n(time units)", response_limit, 1),
         ("X", "Throughput\n(requests per time unit)", targets["X_min"], 1),
-        ("P_block", "Network loss (%)", targets["P_loss_max"], 100),
+        ("P_loss", "Network loss (%)", targets["P_loss_max"], 100),
     )
     figure, axes = plt.subplots(3, 2, figsize=(10.2, 8.15), sharex=True, sharey="row")
     figure.subplots_adjust(left=0.11, right=0.97, bottom=0.10, top=0.83, hspace=0.30, wspace=0.13)
@@ -56,7 +62,7 @@ def plot_study(study_path: Path, output: Path) -> None:
                 widths = [summary["network_95pct_halfwidth"][key] * scale for summary in summaries]
                 axis.errorbar(probabilities, means, yerr=widths, color=color, marker=marker, markersize=5,
                               linewidth=1.45, elinewidth=1, capsize=3, zorder=3)
-            if key == "P_block":
+            if key == "P_loss":
                 axis.set_yscale("log")
                 axis.yaxis.set_major_locator(FixedLocator([0.5, 1, 2, 4, 8]))
                 axis.yaxis.set_major_formatter(FormatStrFormatter("%g"))
