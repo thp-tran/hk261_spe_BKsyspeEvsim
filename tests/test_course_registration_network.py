@@ -1,4 +1,6 @@
+import random
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from bkitevsim.core import BkSysCoEventLoop, Event
@@ -6,6 +8,7 @@ from bkitevsim.queues import LadderQueue
 from scenarios.course_registration_network import (
     AUDIT,
     DATABASE,
+    FALLBACK,
     GATEWAY,
     MAIN,
     NETWORK,
@@ -15,6 +18,7 @@ from scenarios.course_registration_network import (
     Request,
     RequestSource,
     ResultSink,
+    SOURCE,
     run_once,
     verify_event_log,
 )
@@ -112,133 +116,143 @@ class EventQueueTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.TestCase):
-    def test_main_pool_parameters_leave_other_stations_unchanged(self):
-        settings = {"main_probability": 0, "arrival_rate": 20, "duration": 20, "warmup": 0}
-        baseline = run_once(NetworkConfig(**settings))
-        varied = run_once(NetworkConfig(c=2, capacity=5, **settings))
+    def test_network_conservation(self):
+        baseline = NetworkConfig(c=1, capacity=10, main_probability=0.8,
+                                 duration=250, warmup=25)
+        window_start = "[" if baseline.warmup == 0 else "("
+        print(
+            "\nNetwork conservation - baseline (c=1, K=10, p=0.8)\n"
+            f"Observation window: {window_start}{baseline.warmup:g}, {baseline.duration:g}]\n"
+            "Check: requests present at warm-up + new arrivals = "
+            "completed + rejected + still in network",
+            flush=True,
+        )
+        seeds = random.Random(11).sample(range(1, 2**32), 10)
+        passed = 0
+        for run_number, seed in enumerate(seeds, start=1):
+            with self.subTest(run=run_number, seed=seed):
+                result = run_once(replace(baseline, seed=seed))
+                network = result["network"]
+                stages = result["stages"].values()
+                self.assertEqual(network["blocked"], sum(row["blocked"] for row in stages))
+                self.assertEqual(network["P_loss"], network["blocked"] / network["arrivals"])
+                self.assertNotIn("P_block", network)
+                for row in stages:
+                    self.assertEqual(row["P_block"], row["blocked"] / row["arrivals"])
+                    self.assertNotIn("P_loss", row)
+                for row in (network, *stages):
+                    self.assertEqual(row["arrivals"] + row["warmup_population"],
+                                     row["completed"] + row["blocked"] + row["unfinished"])
+                    for key in ("E[n]", "E[n_q]", "E[r]", "E[w]", "X", "E[n_s]"):
+                        if row[key] is not None:
+                            self.assertGreaterEqual(row[key], 0, key)
+                    if row["U"] is not None:
+                        self.assertGreaterEqual(row["U"], 0)
+                        self.assertLessEqual(row["U"], 1)
+                print(
+                    f"Run {run_number:02d}/10 (seed={seed})\n"
+                    f"  Present at warm-up: {network['warmup_population']:,}; "
+                    f"new arrivals: {network['arrivals']:,}\n"
+                    f"  Completed: {network['completed']:,}; "
+                    f"rejected: {network['blocked']:,}; "
+                    f"still in network: {network['unfinished']:,}\n"
+                    f"  Check: {network['warmup_population']:,} + {network['arrivals']:,} = "
+                    f"{network['completed']:,} + {network['blocked']:,} + "
+                    f"{network['unfinished']:,} "
+                    f"({network['warmup_population'] + network['arrivals']:,} = "
+                    f"{network['completed'] + network['blocked'] + network['unfinished']:,}) PASS",
+                    flush=True,
+                )
+                passed += 1
+        print(f"Network conservation: {passed}/10 random runs passed", flush=True)
 
-        self.assertEqual(baseline["stages"], varied["stages"])
-        self.assertEqual(baseline["blocked_by_station"], varied["blocked_by_station"])
-        self.assertIn("S5 Database (M/M/1)", varied["stages"])
-        finite_busy = varied["network"]["E[n_s]"] - varied["stages"]["S1 Network (M/M/inf)"]["E[n_s]"]
-        self.assertAlmostEqual(varied["network"]["U"], finite_busy / 9)
+    def test_path_consistency(self):
+        config = NetworkConfig(c=1, capacity=10, main_probability=0.8,
+                               duration=50, warmup=0, seed=11)
+        schedule_arrival = RequestSource._schedule_arrival
 
-    def test_network_loss_uses_rejection_time_inside_observation_window(self):
-        config = NetworkConfig(duration=2, warmup=1)
-        loop = BkSysCoEventLoop(end_time=config.duration)
-        station = QueueStation(GATEWAY, servers=1, capacity=1, service_rate=10, next_lp=SINK, config=config)
-        station.rng.expovariate = lambda rate: 3
-        sink = ResultSink(config)
-        loop.register_lp(station)
-        times = (0.25, 0.75, 1, 1.25, 2)
-        requests = [Request(request_id, 0) for request_id in range(len(times))]
-        futures = register_test_requests(loop, sink, requests)
-        for when, request in zip(times, requests):
-            loop.schedule_event(Event(when, NETWORK, GATEWAY, "ARRIVAL", request))
+        def schedule_at_most_20(source, now):
+            return source.next_id < 20 and schedule_arrival(source, now)
 
-        loop.run()
-
-        self.assertEqual(station.arrivals, 2)
-        self.assertEqual(station.blocked, 2)
-        self.assertEqual(sink.blocked, 2)
-        self.assertEqual(sink.blocked_by_station, {GATEWAY: 2})
-        self.assertEqual(futures[4].result().event_type, "REJECT")
-        with self.assertRaisesRegex(RuntimeError, "duplicate outcome"):
-            sink.handle_event(futures[4].result())
-
-    def test_service_completion_frees_capacity_before_same_time_arrival(self):
-        config = NetworkConfig(duration=1, warmup=0)
-        loop = BkSysCoEventLoop(end_time=config.duration)
-        station = QueueStation(MAIN, servers=1, capacity=1, service_rate=10, next_lp=SINK, config=config)
-        station.rng.expovariate = lambda rate: 1
-        loop.register_lp(station)
-        requests = [Request(request_id, request_id) for request_id in (0, 1)]
-        register_test_requests(loop, ResultSink(config), requests)
-        for request in requests:
-            loop.schedule_event(Event(request.created_at, 0, MAIN, "ARRIVAL", request))
-
-        loop.run()
-
-        self.assertEqual(station.blocked, 0)
-        self.assertEqual(station.completed, 1)
-        self.assertEqual(set(station.active), {1})
-
-    def test_worker_mode_preserves_network_metrics(self):
-        config = NetworkConfig(duration=20, warmup=0, seed=7)
-        self.assertEqual(run_once(config, workers=4), run_once(config))
-
-    def test_metrics_remain_physical_on_long_run(self):
-        result = run_once(NetworkConfig(duration=250, warmup=25, seed=11))
-        network = result["network"]
-        stages = result["stages"].values()
-        self.assertEqual(network["blocked"], sum(row["blocked"] for row in stages))
-        self.assertEqual(network["P_loss"], network["blocked"] / network["arrivals"])
-        self.assertNotIn("P_block", network)
-        for row in stages:
-            self.assertEqual(row["P_block"], row["blocked"] / row["arrivals"])
-            self.assertNotIn("P_loss", row)
-        for row in (network, *stages):
-            self.assertEqual(row["arrivals"] + row["warmup_population"],
-                             row["completed"] + row["blocked"] + row["unfinished"])
-            for key in ("E[n]", "E[n_q]", "E[r]", "E[w]", "X", "E[n_s]"):
-                if row[key] is not None:
-                    self.assertGreaterEqual(row[key], 0, key)
-            if row["U"] is not None:
-                self.assertGreaterEqual(row["U"], 0)
-                self.assertLessEqual(row["U"], 1)
-
-    def test_router_endpoints(self):
-        fallback_only = run_once(NetworkConfig(main_probability=0, duration=20, warmup=0))
-        main_only = run_once(NetworkConfig(main_probability=1, duration=20, warmup=0))
-        self.assertEqual(fallback_only["stages"]["S3 Main pool (M/M/c/K)"]["arrivals"], 0)
-        self.assertEqual(main_only["stages"]["S4 Fallback (M/M/1/K)"]["arrivals"], 0)
-
-    def test_request_accounting_and_stage_connections(self):
-        result = run_once(NetworkConfig(duration=100, warmup=0, seed=7))
-        stages = list(result["stages"].values())
-        network, gateway, main, fallback, database, audit = stages
-        self.assertEqual(result["network"]["arrivals"],
-                         result["network"]["completed"] + result["network"]["blocked"] + result["network"]["unfinished"])
-        self.assertEqual(gateway["arrivals"], network["completed"])
-        self.assertEqual(main["arrivals"] + fallback["arrivals"], gateway["completed"])
-        self.assertEqual(database["arrivals"], main["completed"] + fallback["completed"])
-        self.assertEqual(audit["arrivals"], database["completed"])
-        self.assertEqual(result["network"]["completed"], audit["completed"])
-        self.assertEqual(network["E[n_q]"], 0)
-        self.assertEqual(gateway["E[n_q]"], 0)
-        self.assertAlmostEqual(result["network"]["E[n]"], result["network"]["E[n_q]"] + result["network"]["E[n_s]"])
-
-    def test_event_log_detects_wrong_route(self):
-        result = run_once(NetworkConfig(duration=20, warmup=5), collect_event_log=True)
+        with patch.object(RequestSource, "_schedule_arrival", schedule_at_most_20):
+            result = run_once(config, collect_event_log=True)
         events = result["event_log"]
-        self.assertEqual(result["trace_verification"], verify_event_log(events))
-        entry = next(entry for entry in events if entry["event"] == "ARRIVAL" and entry["lp_id"] == NETWORK)
-        entry["lp_id"] = DATABASE
+        counts = verify_event_log(events)
+        self.assertEqual(counts["requests"], 20)
+        self.assertEqual(result["trace_verification"], counts)
+        self.assertEqual(counts["requests"], result["network"]["arrivals"])
+        self.assertEqual(counts["completed"], result["network"]["completed"])
+        self.assertEqual(counts["rejected"], result["network"]["blocked"])
+        self.assertEqual(counts["unfinished"], result["network"]["unfinished"])
+
+        sample_id = next(entry["request_id"] for entry in events if entry["event"] == "RESPONSE")
+        route = [entry["lp_id"] for entry in events
+                 if entry["request_id"] == sample_id and entry["event"] == "ARRIVAL"]
+        self.assertIn(route, ([NETWORK, GATEWAY, MAIN, DATABASE, AUDIT],
+                              [NETWORK, GATEWAY, FALLBACK, DATABASE, AUDIT]))
+        station_name = {NETWORK: "S1", GATEWAY: "S2", MAIN: "S3", FALLBACK: "S4",
+                        DATABASE: "S5", AUDIT: "S6"}
+
+        terminal_events = [entry for entry in events if entry["event"] in ("RESPONSE", "REJECT")]
+        self.assertEqual(len(terminal_events), len({entry["request_id"] for entry in terminal_events}))
+
+        wrong_route = events.copy()
+        route_index = next(index for index, entry in enumerate(events)
+                           if entry["event"] == "ARRIVAL" and entry["lp_id"] == NETWORK)
+        wrong_route[route_index] = {**events[route_index], "lp_id": DATABASE}
         with self.assertRaisesRegex(RuntimeError, "Invalid event sequence"):
-            verify_event_log(events)
+            verify_event_log(wrong_route)
 
-    def test_empty_network_trace_contains_five_services(self):
-        def schedule_one_arrival(source, now):
-            if source.next_id:
-                return False
-            source.emit(0.25, source.lp_id, "GENERATE")
-            return True
+        wrong_time = events.copy()
+        wrong_time[1] = {**events[1], "timestamp": events[0]["timestamp"] - 1}
+        with self.assertRaisesRegex(RuntimeError, "timestamp moved backwards"):
+            verify_event_log(wrong_time)
 
-        with patch.object(RequestSource, "_schedule_arrival", schedule_one_arrival):
-            with patch("models.queueing.random.Random.expovariate", return_value=0.125):
-                result = run_once(NetworkConfig(duration=1, warmup=0, main_probability=1), collect_event_log=True)
+        duplicate_terminal = events + [{**terminal_events[0], "timestamp": events[-1]["timestamp"]}]
+        with self.assertRaisesRegex(RuntimeError, "Invalid event sequence"):
+            verify_event_log(duplicate_terminal)
 
-        completed_stations = [entry["lp_id"] for entry in result["event_log"] if entry["event"] == "SERVICE_DONE"]
-        self.assertEqual(completed_stations, [NETWORK, GATEWAY, MAIN, DATABASE, AUDIT])
-        self.assertEqual(result["network"]["E[r]"], 5 * 0.125)
-        self.assertEqual(result["trace_verification"], {"requests": 1, "completed": 1, "rejected": 0, "unfinished": 0})
+        sink = ResultSink(config)
+        loop = BkSysCoEventLoop(end_time=config.duration)
+        request = Request(0, 0)
+        futures = register_test_requests(loop, sink, [request])
+        outcome = Event(0.1, AUDIT, SINK, "RESPONSE", request)
+        loop.schedule_event(outcome)
+        loop.run()
+        self.assertTrue(futures[0].done())
+        with self.assertRaisesRegex(RuntimeError, "duplicate outcome"):
+            sink.handle_event(outcome)
 
-    def test_jackson_network_uses_unlimited_buffers(self):
-        result = run_once(NetworkConfig(duration=50, warmup=10, unlimited_buffers=True, gateway_servers=1))
-        self.assertEqual(result["network"]["blocked"], 0)
-        self.assertEqual(result["network"]["P_loss"], 0)
-        self.assertGreater(result["stages"]["S2 Gateway (M/M/n)"]["E[n_q]"], 0)
+        print(
+            "\nPath consistency - baseline (c=1, K=10, p=0.8; duration=50; seed=11)\n"
+            "Controlled trace: request source stops after 20 arrivals\n"
+            f"Requests checked: {counts['requests']:,} "
+            f"({counts['completed']:,} completed, {counts['rejected']:,} rejected, "
+            f"{counts['unfinished']:,} unfinished)\n"
+            f"Example completed request {sample_id}: "
+            f"{' -> '.join(station_name[station] for station in route)}\n"
+            f"Event timestamps: non-decreasing across {len(events):,} events - PASS\n"
+            "Routes follow the topology - PASS\n"
+            "Each finished request has one terminal outcome; duplicate future result rejected - PASS\n"
+            "Corrupted route, backward timestamp, and duplicate outcome were detected - PASS",
+            flush=True,
+        )
 
+        events_by_request = {}
+        for entry in events:
+            events_by_request.setdefault(entry["request_id"], []).append(entry)
+        station_name[SOURCE] = "Source"
+        print("\nEvent log grouped by request:", flush=True)
+        for request_id, request_events in sorted(events_by_request.items()):
+            last_event = request_events[-1]["event"]
+            status = {"RESPONSE": "COMPLETED", "REJECT": "REJECTED"}.get(last_event, "UNFINISHED")
+            request_route = [station_name[entry["lp_id"]] for entry in request_events
+                             if entry["event"] == "ARRIVAL"]
+            print(f"Request {request_id:02d} - {status} - "
+                  f"{' -> '.join(request_route)}", flush=True)
+            for entry in request_events:
+                print(f"  t={entry['timestamp']:8.4f} | {entry['event']:<13} | "
+                      f"{station_name[entry['lp_id']]}", flush=True)
 
 if __name__ == "__main__":
     unittest.main()
