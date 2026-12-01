@@ -11,8 +11,10 @@ from scenarios.course_registration_network import (
     FALLBACK,
     GATEWAY,
     MAIN,
+    NAMES,
     NETWORK,
     SINK,
+    STATIONS,
     NetworkConfig,
     QueueStation,
     Request,
@@ -36,6 +38,29 @@ def register_test_requests(loop, sink, requests):
     sink.coroutine_run = register_and_wait
     loop.register_lp(sink)
     return futures
+
+
+def station_time_in_window(event_log, config):
+    """Add up, per station, the time each request spends there inside (warmup, duration].
+
+    A request is at station i from its ARRIVAL until SERVICE_DONE at i. A rejected
+    request leaves at the same instant, and an unfinished one stays until the horizon.
+    """
+    entered = {}
+    total = dict.fromkeys(STATIONS, 0.0)
+
+    def add(lp_id, start, end):
+        total[lp_id] += max(0.0, min(end, config.duration) - max(start, config.warmup))
+
+    for entry in event_log:
+        key = (entry["request_id"], entry["lp_id"])
+        if entry["event"] == "ARRIVAL":
+            entered[key] = entry["timestamp"]
+        elif entry["event"] in ("SERVICE_DONE", "REJECT"):
+            add(entry["lp_id"], entered.pop(key), entry["timestamp"])
+    for (_, lp_id), start in entered.items():
+        add(lp_id, start, config.duration)
+    return total
 
 
 class QueueStationTests(unittest.TestCase):
@@ -253,6 +278,62 @@ class NetworkTests(unittest.TestCase):
             for entry in request_events:
                 print(f"  t={entry['timestamp']:8.4f} | {entry['event']:<13} | "
                       f"{station_name[entry['lp_id']]}", flush=True)
+
+    def test_littles_law(self):
+        # Same horizon and warm-up as the study runs. At a station, L and X*W differ only
+        # by requests that straddle the window edges. For the whole network, L also holds
+        # the time rejected requests spent at S1/S2 before rejection, which X*W leaves out.
+        # The largest gap seen at this horizon is about 0.35%, so 1% leaves some room.
+        baseline = NetworkConfig(c=1, capacity=10, main_probability=0.8,
+                                 duration=1000, warmup=100)
+        observed = baseline.duration - baseline.warmup
+        tolerance = 0.01
+        seeds = random.Random(11).sample(range(1, 2**32), 10)
+        rows = {name: [] for name in (*NAMES.values(), "Network")}
+        worst_identity_gap = 0.0
+        passed = 0
+        for run_number, seed in enumerate(seeds, start=1):
+            with self.subTest(run=run_number, seed=seed):
+                config = replace(baseline, seed=seed)
+                result = run_once(config, collect_event_log=True)
+                time_in_window = station_time_in_window(result["event_log"], config)
+                for lp_id in STATIONS:
+                    row = result["stages"][NAMES[lp_id]]
+                    # Exact form: the area under n_i(t) equals the summed time of the
+                    # requests at station i, measured from two independent code paths.
+                    area = row["E[n]"] * observed
+                    gap = abs(time_in_window[lp_id] - area)
+                    self.assertLessEqual(gap, 1e-9 * area, NAMES[lp_id])
+                    worst_identity_gap = max(worst_identity_gap, gap)
+                for name, row in (*result["stages"].items(), ("Network", result["network"])):
+                    littles = row["X"] * row["E[r]"]
+                    error = (littles - row["E[n]"]) / row["E[n]"]
+                    self.assertLess(abs(error), tolerance, name)
+                    rows[name].append((row["E[n]"], row["X"], row["E[r]"], error))
+                passed += 1
+
+        print(
+            "\nLittle's law - baseline (c=1, K=10, p=0.8)\n"
+            f"Observation window: ({baseline.warmup:g}, {baseline.duration:g}], 10 random seeds\n"
+            "Check: E[n] (time average of n(t)) = X * E[r] (completions and response times)\n"
+            f"{'Station':26} {'E[n]':>8} {'X':>8} {'E[r]':>8} {'X*E[r]':>8} "
+            f"{'mean err':>9} {'max |err|':>9}",
+            flush=True,
+        )
+        for name, samples in rows.items():
+            n_mean = sum(s[0] for s in samples) / len(samples)
+            x_mean = sum(s[1] for s in samples) / len(samples)
+            r_mean = sum(s[2] for s in samples) / len(samples)
+            xr_mean = sum(s[1] * s[2] for s in samples) / len(samples)
+            err_mean = sum(s[3] for s in samples) / len(samples)
+            err_max = max(abs(s[3]) for s in samples)
+            print(f"{name:26} {n_mean:8.4f} {x_mean:8.4f} {r_mean:8.4f} {xr_mean:8.4f} "
+                  f"{err_mean:+9.3%} {err_max:9.3%}", flush=True)
+        print(
+            f"Little's law: {passed}/10 random runs passed (|err| < {tolerance:.0%}, "
+            f"exact-form gap at most {worst_identity_gap:.1e} time units)",
+            flush=True,
+        )
 
 if __name__ == "__main__":
     unittest.main()
