@@ -22,6 +22,8 @@ from .logical_coProcess import (
     BkSysCoEventLoop,
     BkSysCoLogicalProcess,
     BkSysFuture,
+    CausalityError,
+    CommunicationError,
     TIMEOUT_ERROR,
 )
 from bkitevsim.queues import PriorityQueue
@@ -30,6 +32,7 @@ __all__ = [
     "Event", "BkSysLogicalProcess", "BkSysLogicalProcessState", "Simulation", "SimulationOptions",
     "BkSysCoLPStatus", "PriorityQueue",
     "BkSysCoEventLoop", "BkSysCoLogicalProcess", "BkSysFuture",
+    "CausalityError", "CommunicationError",
     # PDES-provided async primitives (from LogicalProcess)
     "FIRST_COMPLETED", "FIRST_EXCEPTION", "ALL_COMPLETED",
     "TIMEOUT_ERROR",

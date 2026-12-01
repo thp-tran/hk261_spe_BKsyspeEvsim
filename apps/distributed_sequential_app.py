@@ -55,6 +55,8 @@ class BkSysCoSimpleLP(BkSysCoLogicalProcess):
     - handle_event() receives and processes events (abstract method from BkSysLogicalProcess)
     - coroutine_run() just schedules initial events and waits for simulation end
     """
+
+    MESSAGE_PROCESSING_TIME = 0.02
     
     def __init__(
         self,
@@ -65,7 +67,7 @@ class BkSysCoSimpleLP(BkSysCoLogicalProcess):
         **kwargs
     ):
         initial_state = SimpleLPState()
-        super().__init__(lp_id, initial_state, lookahead=lookahead, **kwargs)
+        super().__init__(lp_id, initial_state, lookahead=min(lookahead, self.MESSAGE_PROCESSING_TIME), **kwargs)
         
         self.num_lps = num_lps
         self.lookahead = lookahead
@@ -169,8 +171,7 @@ class BkSysCoSimpleLP(BkSysCoLogicalProcess):
         step = event.payload.get("seq", 0)
         self._pending_compute_step = step
 
-        # Model message processing time (e.g., 0.05 simulation time units)
-        processing_time = 0.02
+        processing_time = self.MESSAGE_PROCESSING_TIME
         gvt = self._event_loop.current_time if self._event_loop else 0.0
         self.logger.info(f"LP {self.lp_id}: LVT={self.local_virt_time:.3f} GVT={gvt:.3f} Processing message for {processing_time} time units...")
         # Schedule a completion event to model processing time

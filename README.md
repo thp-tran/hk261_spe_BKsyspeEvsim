@@ -8,32 +8,19 @@
 
 BkitEvsim is a simulation framework designed for system performance evaluation and simulation. Built for HCMC University of Technology (VNU-HCM) Course CO3007, this framework provides both synchronous and coroutine-based simulation capabilities with multiple dispatcher options.
 
-## Using uv
-
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if it is not already available. From the project root, run:
-
+### Build Targets
 ```bash
-uv sync
-uv run python -m scenarios.coroutine_network_sim
-uv run python -m apps.distributed_sequential_app
-uv run python -m apps.synchronous_sequential_app
-```
-
-`uv sync` creates the local `.venv` environment from `pyproject.toml` and `uv.lock`. The project currently has no third-party dependencies. To add one later, use `uv add <package>`; to remove it, use `uv remove <package>`. Commit `pyproject.toml` and `uv.lock` so everyone uses the same resolved dependencies. Keep `.venv` and Python caches out of Git.
-
-### Make targets
-```bash
-# Run all examples
-make samples
+# Build and run all examples
+make examples
 
 # Run coroutine network simulation
-make scenario-coroutine
+make examples-coro
 
 # Run distributed sequential dispatcher app
-make app-distributed
+make examples-distributed
 
 # Run simple synchronous app (no asyncio)
-make app-synchronous
+make examples-sync
 ```
 
 ### Individual Example Commands

@@ -27,3 +27,7 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+.codex
+
+/results/

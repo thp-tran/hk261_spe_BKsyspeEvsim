@@ -250,7 +250,7 @@ class DistributedEventDispatcher(SequentialEventDispatcher):
         
         for lp_id, event in self._lp_next_event.items():
             if event is not None:
-                if min_event is None or event.timestamp < min_event.timestamp:
+                if min_event is None or (event.timestamp, event.priority) < (min_event.timestamp, min_event.priority):
                     min_event = event
                     min_lp_id = lp_id
         

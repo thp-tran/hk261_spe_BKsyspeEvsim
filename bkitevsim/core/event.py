@@ -23,11 +23,11 @@ class Event:
     """
     Represents a discrete event in the simulation.
     
-    Events are ordered by timestamp for priority queue operations.
-    The order=True parameter generates comparison methods based on timestamp.
+    Events are ordered by timestamp, then by scheduling priority.
     
     Attributes:
         timestamp: The simulation time when the event occurs.
+        priority: Lower numbers dispatch first at the same timestamp.
         sender_id: ID of the LP that sent the event.
         receiver_id: ID of the LP that should receive the event.
         event_type: Type/category of the event.
@@ -35,6 +35,7 @@ class Event:
         event_id: Unique identifier for this event.
     """
     timestamp: float
+    priority: int = field(default=0, kw_only=True)
     sender_id: int
     receiver_id: int
     event_type: str
@@ -59,7 +60,7 @@ class Event:
 
 # Convenience function for creating events
 def create_event(timestamp: float, sender_id: int, receiver_id: int,
-                 event_type: str, payload: Any = None) -> Event:
+                 event_type: str, payload: Any = None, *, priority: int = 0) -> Event:
     """Factory function to create a new event.
     
     Args:
@@ -68,8 +69,9 @@ def create_event(timestamp: float, sender_id: int, receiver_id: int,
         receiver_id: ID of the LP that should receive the event.
         event_type: Type/category of the event.
         payload: Optional data payload associated with the event.
+        priority: Scheduling priority at a shared timestamp.
         
     Returns:
         A new Event instance.
     """
-    return Event(timestamp, sender_id, receiver_id, event_type, payload)
+    return Event(timestamp, sender_id, receiver_id, event_type, payload, priority=priority)

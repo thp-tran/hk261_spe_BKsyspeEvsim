@@ -32,6 +32,7 @@ class SimulationOptions:
         stats_file: Optional stats file path.
         verbose: Enable verbose logging.
         model_params: Additional model parameters.
+        workers: Number of workers available to coroutine event dispatch.
     """
     def __init__(
         self,
@@ -43,6 +44,8 @@ class SimulationOptions:
         stats_file: Optional[str] = None,
         verbose: bool = False,
         model_params: Dict[str, Any] = None,
+        *,
+        workers: int = 1,
     ):
         """Initialize SimulationOptions.
         
@@ -55,6 +58,7 @@ class SimulationOptions:
             stats_file: Optional stats file path. Defaults to None.
             verbose: Enable verbose logging. Defaults to False.
             model_params: Additional model parameters. Defaults to None.
+            workers: Number of workers available to coroutine event dispatch.
         """
         self.end_time = end_time
         self.dispatcher = dispatcher
@@ -64,6 +68,7 @@ class SimulationOptions:
         self.stats_file = stats_file
         self.verbose = verbose
         self.model_params = model_params or {}
+        self.workers = workers
 
 
 class Simulation:
@@ -178,7 +183,8 @@ class Simulation:
             # Use BkSysCoEventLoop for coroutine LPs
             self.dispatcher = BkSysCoEventLoop(
                 end_time=self.options.end_time,
-                bucket_width=self.options.bucket_width
+                bucket_width=self.options.bucket_width,
+                workers=self.options.workers,
             )
         elif dispatcher_type == "sequential":
             self.dispatcher = SequentialEventDispatcher(
@@ -209,16 +215,9 @@ class Simulation:
         if self.dispatcher is None:
             self._create_dispatcher()
         
-        # Check if dispatcher is BkSysCoEventLoop
-        from bkitevsim.core.logical_coProcess import BkSysCoEventLoop
-        is_coroutine_dispatcher = isinstance(self.dispatcher, BkSysCoEventLoop)
-        
         # Register all LPs with dispatcher
         for lp in self.lps.values():
             self.dispatcher.register_lp(lp)
-            # For coroutine dispatcher, also set the event loop reference on LP
-            if is_coroutine_dispatcher and hasattr(lp, 'set_event_loop'):
-                lp.set_event_loop(self.dispatcher)
         
         # Run simulation
         logger.info(f"Starting simulation with {len(self.lps)} LPs using {self.options.dispatcher} dispatcher")

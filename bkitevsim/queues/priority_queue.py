@@ -11,7 +11,7 @@
 PriorityQueue - A generic priority queue wrapper using LadderQueue implementation.
 
 Provides a standard heapq-like interface using LadderQueue internally.
-Supports both Event objects (using timestamp for priority) and generic items
+Supports both Event objects (ordered by timestamp and scheduling priority) and generic items
 with explicit priority values.
 """
 from __future__ import annotations
@@ -65,7 +65,7 @@ class PriorityQueue(Generic[T]):
         return None
     
     def peek_priority(self) -> Optional[float]:
-        """Peek at the priority of the highest priority item."""
+        """Return the next event's timestamp or the next generic item's priority."""
         if self._queue.size() > 0:
             # LadderQueue has peek_timestamp() method
             return self._queue.peek_timestamp()
