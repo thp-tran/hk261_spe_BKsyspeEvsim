@@ -132,6 +132,19 @@ def _case_order(result: dict[str, Any]) -> tuple[int, int, float]:
     return config["c"], config["capacity"], config["main_probability"]
 
 
+def print_simulation_table(results: list[dict[str, Any]], replications: int) -> None:
+    """Print one row of simulated network means per factorial configuration."""
+    print(f"\nSimulation results ({replications} runs per configuration)")
+    print(f"{'c':>2} {'K':>3} {'p':>4} {'E[r]':>10} {'X':>10} {'P_loss':>10}")
+    for result in sorted(results, key=_case_order):
+        c, capacity, p = _case_order(result)
+        network = result["summary"]["network"]
+        mean_r, x, loss = (network[key] for key in ("E[r]", "X", "P_loss"))
+        response_text = "n/a" if mean_r is None else f"{mean_r:.4f}"
+        loss_text = "n/a" if loss is None else f"{loss:.3%}"
+        print(f"{c:>2} {capacity:>3} {p:>4.1f} {response_text:>10} {x:>10.4f} {loss_text:>10}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration", type=float, default=1000.0)
@@ -192,6 +205,7 @@ def main() -> None:
             f"warmup={summary['config']['warmup']:g}, E[r]={response_text}, X={x:.4f}, P_loss={loss_text}, {status}",
             flush=True,
         )
+    print_simulation_table(configs, args.replications)
     print(f"Results saved to {args.output}", flush=True)
 
 
